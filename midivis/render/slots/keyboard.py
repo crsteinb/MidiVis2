@@ -113,7 +113,7 @@ class KeyboardSlot(SlotBase):
 
     def draw(self, screen, rect, app, fonts, settings) -> None:
         pal = self.get_pal(settings)
-        active_notes = app.active_notes | app.kb_notes
+        active_notes = app.active_notes | app.kb_notes | getattr(app, 'input_notes', set())
         kx, fwi, wkw, wkh, bkw, bkh = self._key_dims(rect)
 
         draw_handle(screen, rect.x, rect.y, rect.height, pal)

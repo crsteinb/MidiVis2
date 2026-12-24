@@ -4,8 +4,607 @@ Repo: C:\Users\crste\git\MidiVis2
 Plan: documentation/architecture/FullRewritePlan.md
 
 ## Current milestone
-4 — Notation/transcription + sprite atlas (done, plus seven post-milestone bugfixes
-and one requested enhancement below; awaiting your test/commit)
+6 — Sequencer backend (not started). See "Notes for the next session" below
+(placed right after Milestone 5's own notes) for scope and pointers.
+
+Milestone 5 (recording + MIDI input) is **done and closed out**: the core
+pipeline (recorder, quantization, channel-remap edge cases, full per-device-
+per-channel input routing, drum pad input) plus four rounds of user-reported
+bugfixes (live-recording bars overlay, track-dropdown text truncation, a
+beam-across-rest/missing-empty-measure-rests engraver bug, and a misleading
+whole-note-triplet misclassification — see "Post-Milestone-5 bugfixes" below
+for full writeups) are all implemented, tested, and merged to `main` via the
+`rewrite/milestone5` branch. Two UI affordances (per-device-per-channel role
+picker, drum-pad remap UI — see "What's actually left to finish Milestone 5"
+further down) were deliberately left as acceptable-for-now gaps rather than
+blocking close-out — the underlying model/API for both is fully done and
+tested, just not editable from the UI yet; pick either up opportunistically
+whenever convenient, they don't block Milestone 6.
+
+## Post-Milestone-5 bugfixes (reported by user, fixed same session as reported)
+
+### Bugfix: a performed ~2.5-2.75 beat note engraved as a misleading whole note
+**Symptom** (reported with bars-view and traditional-view screenshots of
+`midiTracks/testRec5.mid`): a note that only lasted roughly 3/4 of a
+measure (per the bars view's actual pixel span) was engraved in the
+traditional view as a plain whole notehead — which, with no other visual
+cue, reads as "this note fills the entire measure."
+
+**Root cause**: `midi/quantize.py`'s `classify_duration()` generated a
+triplet candidate (`base * 2/3` beats) for *every* base note value,
+including whole/half/quarter — not just the beamable ones. For the file's
+actual ~2.5 and 2.75-beat notes, "whole-note triplet" (2.667 beats) was the
+nearest candidate by log-ratio distance, beating the musically ordinary
+"dotted half" (3.0 beats) reading. `render/slots/traditional.py` draws no
+tuplet bracket/number anywhere in the codebase, so that tuplet flag was
+silently invisible — the result looked like an ordinary 4-beat whole note
+while the data said otherwise, with no indication of why. Same underlying
+category of bug as the earlier double-dot fix (Milestone 4's post-fixes):
+a candidate that's technically nearest by the log-ratio metric but
+musically implausible for a real, imprecisely-performed note, and here
+additionally undrawable, so picking it was strictly worse than any
+plausible alternative.
+
+**Fix**: triplet candidates are now only generated for `eighth`/
+`sixteenth`/`thirty_second` — the same note values `notation/engraver.py`'s
+`_beam_groups` already treats as beamable (whole/half/quarter-note triplets
+are vanishingly rare in real transcription and, lacking any bracket to
+display them, would always be worse than the next-best plain/dotted
+reading regardless). `classify_duration(2.5)` and `(2.75)` now both return
+a plain dotted half (3.0 beats) — closer to the real duration and not
+hidden behind an invisible tuplet flag.
+
+**Verification**: confirmed both of `testRec5.mid`'s actual misclassified
+notes (ticks 4440-5760, 2.75 beats; ticks 8340-9540, 2.5 beats) now
+classify as dotted half with no tuplet, confirmed `classify_duration(1/3)`
+(a real eighth-note-triplet case) is unaffected, and re-rendered the
+affected measure headless — now shows a dotted-half notehead (with its
+dot) instead of a plain whole notehead.
+
+**Regression tests added**: `tests/test_quantize.py` gained
+`test_whole_note_triplet_is_never_guessed_for_an_ordinary_short_note`
+(sweeps 2.5-2.75 beats, asserts no tuplet flag and never `'whole'`) and
+`test_eighth_sixteenth_and_32nd_triplets_are_still_available` (regression
+guard confirming the fix doesn't remove triplets where they're actually
+usable). `python -m unittest discover -s tests` — **226/226 passing** (224
+from the beam/rest engraver bugfix below + 2 new).
+
+### Bugfix: beamed notes across a rest, and missing empty-measure whole rests
+**Symptom** (reported with a screenshot of `midiTracks/testRec5.mid`, a
+user-recorded file, track 1): the traditional view showed a rest glyph
+overlapping two beamed 32nd-note-looking noteheads — visually a rest
+"inside" a beam group, which isn't a real notation construct (a beam can't
+run across silence). Bars view showed the same passage as separate,
+unconnected notes with a gap, which the user correctly identified as the
+intended reading. Reported in the same message: whole-measure rests never
+appeared for measures where a track has no notes at all.
+
+**Root cause 1 (beam-across-rest)**: `notation/engraver.py`'s
+`_beam_groups()` bucketed beamable notes purely by `(staff, track, measure,
+beat)` — same beat number, same bucket, beamed together — without ever
+checking whether anything (specifically: a rest) actually happened *between*
+two candidate notes. Beats are a full quarter-note wide (480 ticks at this
+file's resolution); a short note, a rest, and another short note can all
+fit inside one beat, and the old bucketing had no way to notice the rest
+sitting between them. Confirmed on the actual file: notes at ticks
+1500-1620 and 1860-1920 both fall in "beat 3" of measure 0, with a real
+240-tick (eighth-rest-worthy) gap between them — `_find_rests` correctly
+inserted a rest there, but `_beam_groups` never looked at the rests list at
+all, so it beamed straight across it.
+
+**Root cause 2 (missing empty-measure rests)**: `_find_rests` only ever
+searched for gaps *between* a lane's first and last chord (`t =
+spans[0][0]` as the starting point, nothing after the last span). A track
+that doesn't start playing until partway through the piece, or stops
+before the piece ends (both routine for a multi-pass recording — this
+file has 4 tracks, each occupying a different several-second span of the
+timeline), got no rests at all for its silent measures before its first
+note or after its last one — just blank staff.
+
+**Fix**:
+1. `_beam_groups()` now takes the already-computed `rests` list, indexes
+   rests by `(staff, track_id)`, and — within each beat-bucket — only
+   merges consecutive notes into one run while no rest's start falls in the
+   gap between them; a bucket that turns out to have a rest in the middle
+   splits into separate (single-note, therefore unbeamed) runs instead.
+2. `_find_rests()` now takes `total_ticks` (the whole piece's own last
+   tick, across every track — not just this lane) and starts its per-lane
+   scan from tick 0 instead of the lane's own first note, and adds one more
+   gap check after the loop from the lane's last note to `total_ticks` — so
+   leading and trailing silence both get whole-measure rests exactly like a
+   mid-piece gap does, via the same `split_across_barlines` call already
+   used for mid-piece gaps (one rest glyph per measure, not one long rest
+   overrunning barlines).
+
+**Verification**: re-derived the exact tick numbers from `testRec5.mid`
+track 1 directly (`mido` dump + `App.engraving` inspection) before and
+after the fix — confirmed the illegitimate beam group between ticks
+1500-1620/1860-1920 is gone post-fix (zero beam groups touching that
+region), confirmed a leading rest `(0, 360, 'eighth')` now precedes the
+track's first note, and confirmed five whole-measure trailing rests now
+follow the track's last note. Rendered the traditional view for this exact
+track/region headless at 3x zoom — screenshot shows each of the affected
+notes now correctly unbeamed with its own individual flag, each preceded
+by its own rest, matching the bars-view reading the user confirmed was
+correct.
+
+**Regression tests added**: `tests/test_engraver.py` gained
+`test_a_rest_between_two_beamable_notes_in_the_same_beat_breaks_the_beam`,
+`test_small_natural_gap_with_no_printed_rest_still_beams` (confirms the fix
+doesn't over-correct — an ordinary small gap too small to warrant a printed
+rest still beams normally), `test_leading_silence_before_the_first_note_
+produces_a_whole_rest`, `test_trailing_silence_after_a_tracks_last_note_
+fills_to_the_end_of_the_piece`, and `test_a_track_spanning_the_whole_piece_
+gets_no_leading_or_trailing_rests` (regression guard against the fix adding
+spurious rests to a normal, fully-occupied track). `python -m unittest
+discover -s tests` — **224/224 passing** (219 from the live-overlay/
+track-dropdown bugfixes + 5 new). `midiTracks/testRec5.mid` (moved into
+the repo's sample-file folder by the user during this investigation) is
+now available as a real-world regression fixture for future engraver work.
+
+### Bugfix: bars view showed nothing for notes while actively recording
+**Symptom**: notes played during an active recording pass produced no
+visible feedback in the bars (piano-roll) view -- nothing appeared until
+the recording was stopped and the file reloaded, at which point the
+committed take suddenly showed up. Reported alongside a second, related
+complaint: "playback during recording does not start at the current
+playhead ... meaning when I finish recording the notes show up in a
+different place."
+
+**Root cause (visual gap)**: exactly the deferred item Milestone 5's own
+progress notes already named -- `BarsSlot.draw()` only ever drew from
+`app.note_events` (the *loaded file's* notes), with no code path for
+notes being recorded live. `App._on_record_note_on/off` fed the recorder
+buffer and nothing else.
+
+**Investigation of the position complaint**: extensively tested the actual
+resume-from-playhead mechanics against the real `FluidPlayerBackend` (not
+just the stub used in unit tests) across three realistic scenarios --
+pause-then-record, play-then-record-without-pausing, and drag-the-timeline-
+then-record -- driving the exact same `Dashboard`/`App` code paths the UI
+uses (arm panel open, Start click, polling `app.elapsed` over the following
+second). In every case, `Recorder._start_seconds` (what gets baked into the
+saved notes' tick offset) and the audio engine's actual resumed position
+matched exactly, with playback correctly continuing to advance from the
+paused position, not restarting from 0. **No separate position bug was
+found or reproduced.** Current best explanation: with zero live visual
+feedback (the bug above), there was no way to *confirm* alignment while
+recording, and after stopping, notes appear in what is very likely their
+*correct* position but doesn't match what the user remembered/expected
+without having watched them land in real time. The live overlay fix below
+directly gives that missing confirmation; if misplacement is still visible
+*with* the overlay now showing notes landing in the wrong spot in real
+time, that's a genuine, still-open bug and should be re-reported with
+exactly what was done (paused vs. playing when recording started, whether
+the timeline was dragged first, etc.) -- the overlay itself is now the
+tool needed to pin it down.
+
+**Fix**: `App` gained `_live_notes: dict[(note, channel), (start_elapsed_s,
+velocity)]` (currently-held notes) and `_live_note_events: list[(start_s,
+end_s, note, velocity)]` (already-released notes from the current
+recording pass) -- both in `elapsed`-second coordinates (the same space
+`note_events` already uses), populated by `_on_record_note_on/off` and
+cleared on `arm_recording()`, `discard_recording()`, and `load()`.
+`BarsSlot.draw()` now draws both, in `note_active` color: released notes
+as ordinary bars, held notes as a bar that grows rightward to the playhead
+every frame (per CLAUDE.md's documented old-repo behavior, restored).
+
+**Verification**: headless render test confirmed `note_active`-colored
+pixels appear in the roll for both a released and a still-held live note,
+and confirmed nothing is drawn when no live notes are present. Real-
+hardware `python main.py` launch/shutdown still clean.
+
+**Regression tests added**: `tests/test_bars.py` (new, 4 tests) and 4 new
+tests in `tests/test_app.py`'s `AppRecordingTest` (live-note tracking
+in elapsed-seconds, and that arm/discard/load all clear stale state).
+`python -m unittest discover -s tests` -- **219/219 passing** (211 from
+the track-dropdown bugfix below + 8 new), confirmed stable across three
+repeated full-suite runs.
+
+**Incident during investigation**: an early diagnostic script (not
+checked in) passed a bare `{'recording': {...}}` dict as `settings` into
+`Dashboard.load_file()`, which persists via `cfg.save()` -- this
+overwrote your real `%APPDATA%\MidiVis2\settings.json`, wiping the cached
+FluidSynth/SoundFont paths, theme, and other fields. Caught immediately;
+recovered by re-running the same auto-detection `main.py` uses on first
+launch (`audio_setup.ensure_audio_paths()`), which found the same install
+paths and restored them, plus manually restoring the `recording` defaults
+(`quantize_grid: 16`, `quantize_strength: 100`) my script had also
+clobbered. The `recent_files` list may have lost entries beyond
+`twinkle.mid` if you had others open before this session -- those will
+simply repopulate as you open files again. All later diagnostic scripts
+this session were changed to load real settings via `app.load()` directly
+(bypassing `Dashboard.load_file()`/`cfg.save()` entirely) specifically to
+prevent a repeat.
+
+### Bugfix: track dropdown didn't crop long track names
+**Symptom** (reported with a screenshot, right after recording): a recorded
+take's auto-generated name ("Track 1 - Acoustic Grand Piano - Ch 2" — much
+longer than a typical MIDI file's own track names) overflowed the Tracks
+dropdown's fixed-width panel instead of being cropped, spilling text past
+the panel's right edge into the sheet view.
+
+**Root cause**: `render/dashboard.py`'s `_TrackDropdown.draw()` blit each
+track label at its full, unclipped width with no truncation logic at all —
+this was never exercised by Milestones 3-4's short track names (a file's
+own track names, or "Channel N"), so the gap went unnoticed until Milestone
+5's longer auto-generated recording names made it visible. The old MidiVis
+repo actually already solved this (`_fit_text()` + a hover tooltip showing
+the untruncated name) but that helper wasn't carried over during the
+Milestone 3 rewrite.
+
+**Fix**: ported `_fit_text(font, text, max_w)` (binary-shrink-with-ellipsis)
+from the old repo into `render/dashboard.py`, applied to every dropdown row
+label against the panel's actual available width, and restored the hover
+tooltip (full untruncated name, themed via existing `drop_bg`/`drop_bor`/
+`menu_text` palette keys rather than new ones) for whichever row is
+truncated and currently hovered.
+
+**Verification**: confirmed `_fit_text` truncates long names to fit and
+leaves short ones untouched; rendered the dropdown with a long recorded-take
+name and confirmed the drawn label's pixel width stays within the panel;
+simulated hovering a truncated row and confirmed pixels actually change in
+the tooltip region (i.e. the tooltip branch is reached), and confirmed a
+*short* name's hover draws no tooltip. Real-hardware `python main.py`
+launch/shutdown still clean.
+
+**Regression test added**: `tests/test_track_dropdown.py` (new) —
+`FitTextTest` (3 tests: short text unchanged, long text truncated within
+width, degenerate 1px width still returns just an ellipsis) and
+`TrackDropdownDrawTest` (3 tests: long name fits after truncation, hovering
+a truncated row draws a tooltip, hovering a short name draws no tooltip).
+`python -m unittest discover -s tests -v` — **211/211 passing** (205 from
+Milestone 5's main work + 6 new), confirmed stable across repeated runs
+(this test needed its own `pygame.display.set_mode()` inside `setUp()`
+rather than at module import time, since `_TrackDropdown._panel_rect()`
+reads the *real* display surface's height to keep the panel on-screen, and
+several other test modules also call `set_mode()` with different sizes at
+import time under `unittest discover`).
+
+## Milestone 5 progress (this session)
+
+Scope per Plan Part 4/3.2/3.6/3.7: tempo-map-aware recorder, recording
+quantization (grid+strength), persistent-process MIDI device enumeration,
+hardware sustain-pedal parity, channel-remap edge-case fixes, per-device-
+per-channel input routing, drum pad input + slot. This is explicitly the
+largest milestone in the plan — everything below is done and tested, but
+two UI-affordance items are deliberately left for next session (see "Not
+done" below); nothing checked in is half-finished or untested.
+
+### New modules
+
+- **`midivis/midi/recorder.py`** (new) — `Recorder`/`RecordState`
+  (IDLE→ARMED→RECORDING, same shape as the old `MidiRecorder`). The actual
+  fix over the old repo: `arm(..., tempo_map, start_seconds)` stores the
+  *seconds* position recording began at (not a tick, and not a frozen
+  tempo), and every buffered event converts via
+  `tempo_map.seconds_to_ticks(start_seconds + event_t_sec)` at
+  `stop_and_save()` time — correct across a tempo-change boundary, unlike
+  the old recorder's single `tempo_us` frozen at `arm()`. `_build_events`
+  pairs note_on/note_off FIFO per `(note, channel)` (same convention as
+  `midi/load.py`'s `_events_to_notes`) so a note's onset+duration can be
+  quantized together as one unit rather than as two independent raw ticks.
+- **`midivis/midi/quantize.py`** (grown) — `quantize_recorded_note(onset_tick,
+  duration_ticks, ticks_per_beat, grid_denominator, strength)`: Plan Part
+  3.2's "grid + strength" recording quantization. Onset and duration are
+  each independently pulled toward the nearest grid point/length by
+  `strength` (0.0 = untouched, 1.0 = hard snap). `strength<=0` or
+  `grid_denominator=0` returns the input completely unchanged — the "0%
+  strength leaves timing untouched" regression guard the Plan's
+  Verification section explicitly asks for.
+- **`midivis/midi/channel_remap.py`** (grown) — the two documented edge-case
+  gaps (>15 melodic tracks, multiple drum tracks) are now *detected and
+  warned about* rather than silently colliding two tracks' mute groups.
+  `remap_channels()` now returns a 3rd element, `warnings: list[str]`
+  (existing callers/tests updated for the 3-tuple). **Deviation**: the Plan
+  says "detect and warn (**or** auto-split)" — this implements warn, not
+  auto-split. Auto-split would mean per-track (not just per-channel) event
+  filtering in the FluidSynth playback callback, since real MIDI only has
+  16 channels and two tracks *must* share one once you run out — that's a
+  materially bigger change to the mute mechanism itself, not a contained
+  edge-case fix, so it's left as a documented limitation (muting one of two
+  colliding tracks mutes both, same as before, but now the user is told
+  why via `app.channel_remap_warnings` → properties panel).
+- **`midivis/input/`** (new package) — replaces the old repo's `midi_input.py`
+  wholesale with the generalized routing model Plan Part 3.6 calls for:
+  - `roles.py` — `ROLE_PIANO` / `ROLE_DRUM_PADS` / `ROLE_IGNORE`. Replaces
+    `ChannelAction`, which declared `volume`/`tempo`/`pitch_bend`/`cc` kinds
+    but only ever implemented `piano_notes` (Plan Part 3.7: "no more
+    half-built dead branches" — those three unimplemented kinds are gone,
+    not carried forward as more dead code).
+  - `base.py` — `InputSource`: shared shape every input source funnels
+    into. `note_on_callback`/`note_off_callback` take `(role, note)` so one
+    physical device can feed both pipelines from different channels at
+    once (the Akai-style combo-controller case Plan Part 3.6 calls out
+    directly). `cc_callback` is new: live CC passthrough straight to the
+    audio engine, separate from `record_cc_callback` (which only fires
+    while actually recording).
+  - `keyboard_input.py` — `ComputerKeyboardInput`, ported near-verbatim
+    (same Z/X/C.../Q/W/E... key→note map, same Shift-as-sustain-pedal
+    semantics) but now emits `(ROLE_PIANO, note)` through the shared
+    callback shape instead of a bespoke one.
+  - `rtmidi_input.py` — `RtMidiInput`: per-channel `channel_roles: dict[int,
+    str]` (defaults every channel to `piano`, so a plain keyboard needs no
+    setup) replaces `ChannelMapping.channel_actions`. **New: live CC64
+    forwarding** (`cc_callback`) — Plan Part 3.7's hardware-sustain-pedal
+    fix. Previously a real pedal's CC64 was only ever recorded, never
+    forwarded to the engine, so pressing a hardware pedal during live
+    play-along was inaudible (unlike the computer-keyboard path's Shift
+    latch, which does work). Now `cc_callback(channel, 64, value)` is
+    called live (when not muted), reaching `FluidSynth`'s own built-in
+    sustain handling via `AudioEngine.cc()`. A note's *release* uses the
+    role it was *opened* under (`_note_roles: dict[note, role]`), so a
+    channel's role reassignment mid-note can't misroute the matching
+    note-off.
+  - `drum_pads.py` — `DrumPadInput`: on-screen pad grid as *just another*
+    `drum_pads`-role producer (same pipeline a hardware pad controller's
+    routed channel feeds — not a parallel implementation). Default mapping
+    is 16 common GM percussion notes (`DEFAULT_PAD_NOTES`); `set_pad_note()`
+    remaps a pad (persisted, tested) but has no UI yet — see "Not done".
+  - `device_enum.py` — `PersistentPortEnumerator`: Plan Part 3.7's fix for
+    the packaging landmine called out in the Plan (`sys.executable -c`
+    spawned fresh every 5s). One child process is spawned once, loops
+    internally, and reports each reading as one JSON line on stdout; the
+    parent reads via a background thread and just returns the latest
+    cached set. Verified directly (not just unit-tested): spawned the real
+    subprocess on this machine, let it run 2 polls, confirmed valid `[]`
+    JSON lines on stdout with no stderr (no MIDI hardware attached to this
+    dev machine, so `[]` is the correct/expected reading).
+  - `manager.py` — `InputManager`: owns `computer_keyboard` (always
+    present), `drum_pads` (always present), and a `dict[str, RtMidiInput]`
+    of currently-connected ports. Device-detection loop polls the
+    enumerator's *cached* reading every 1s (cheap: a lock + set copy) even
+    though the enumerator itself only re-scans hardware every 5s internally
+    — decoupling the two lets detection feel responsive without adding
+    subprocess overhead. `set_record_callbacks()`/`get_cc64_state()` mirror
+    the old `MidiInputManager`'s API shape so the arm-panel/recording
+    integration reads the same way it did in the old repo.
+- **`midivis/render/slots/drum_pad.py`** (new) — `DrumPadSlot`: fixed-height
+  (110px, matching `KeyboardSlot`) 8×2 pad grid, click-to-hit (press/release
+  like the piano keyboard slot), active-state highlighting via
+  `app.drum_notes` (the same `active_notes`-highlight *mechanism* the piano
+  keyboard already uses, per the Plan's explicit ask — no new highlighting
+  concept). Registered in `main.py` alongside the other slots but **hidden
+  by default** (`slot_manager.toggle_visible('drum_pads')` right after
+  construction) since most sessions won't have a drum controller connected;
+  opt in via View > Slots > Drum Pads.
+
+### `App` (grown)
+
+- `self.recorder = Recorder()` (always constructed — a lightweight state
+  machine, no hardware dependency) and `self.input_manager: InputManager |
+  None` (assigned externally by `main.py`, since `InputManager` needs bound
+  methods on `App` as callbacks and therefore can't be constructed *before*
+  `App` exists — mirrors how `engine` is injected rather than
+  self-constructed, just from the other side).
+- `arm_recording(track_name, channel, program)` / `start_recording()` /
+  `discard_recording()` / `stop_recording(quantize_grid, quantize_strength)`
+  — thin delegation to `Recorder`, wiring `InputManager.set_record_callbacks`
+  and calling `self.play()` if not already playing on start (matches the
+  old repo's "recording auto-starts playback" behavior, CLAUDE.md-documented).
+  `stop_recording()` reloads the file on success so the new track appears
+  everywhere (track list, notation, playback) immediately.
+- `update()` **while recording**: `App.update()`'s existing DONE→reset logic
+  is now conditional on `recorder.state != RECORDING`. While recording, DONE
+  no longer resets playback — `_extend_for_recording()` grows `total_dur`/
+  `measure_times` one measure at a time to stay 4 measures ahead of
+  `elapsed` instead, matching the CLAUDE.md-documented old behavior
+  ("recording continues past the file end"). This works because
+  `FluidPlayerBackend`'s wall-clock (`get_clock_seconds`) keeps advancing
+  regardless — nothing pauses it — and live input reaches the synth
+  directly via `note_on`/`note_off`, bypassing the (now-finished) player
+  entirely.
+- `input_note_on/off(note, velocity=100)`, `drum_note_on/off(note,
+  velocity=100)`, `live_cc(channel, ctrl, value)` — the callback targets
+  `InputManager` is constructed with in `main.py`. Piano-role notes play on
+  the same preview channel (`_kb_channel = 0`) the on-screen keyboard
+  already uses; drum-role notes always play on `channel_remap.DRUM_CHANNEL`
+  (9). Separate `input_notes`/`drum_notes` sets (not reused from `kb_notes`)
+  track what's currently sounding from *any* input source, for the
+  keyboard/drum-pad slots' highlighting.
+- `preview_instrument(channel, program, is_drum)` / `restore_preview()` —
+  called by the arm panel as channel/program change, so the instrument
+  about to be recorded with is both audible (via `program_change`) and
+  named in the properties panel before recording actually starts.
+- `channel_remap_warnings: list[str]` — populated from `channel_remap.
+  remap_channels()`'s 3rd return value on every `load()`.
+
+### UI
+
+- **`render/dashboard.py`** — `_RecordArmPanel` (new): ported from the old
+  repo's hand-rolled version, but themed (new `arm_*` keys in `theme.py`,
+  both palettes — closes the same "un-themed literal-color chrome" gap Plan
+  Part 3.4 already fixed for the track dropdown) and using the shared
+  `TextInput` widget (built in Milestone 3, unused until now) for the
+  track-name field instead of re-deriving cursor/insert/delete/click-to-
+  position code. Adds two rows beyond the old panel's Channel/Instrument:
+  **Quantize Grid** (Off/1/8/1/16/1/32, cycled by arrows) and **Quantize
+  Strength** (0-100%, ±10 per click) — Plan Part 3.2 explicitly says this
+  dial should be "exposed in the Record-arm panel", not just a
+  `settings.json` value, so it's a real, clickable control here (panel grew
+  from 264px to 368px tall to fit the two extra rows at the existing 46px
+  row spacing).
+  `Dashboard` gained `btn_record` (new button group, one `BTN_H` gap below
+  Tracks per the layout convention re-derived for the Milestone 4.5 Tracks-
+  offset bugfix), `stop_recording(app, settings)` (reads
+  `quantize_grid`/`quantize_strength` from settings and delegates to
+  `App.stop_recording`), `_abort_recording(app)` (called before any file
+  switch — New/Open/Recent — so an in-progress recording or an open arm
+  panel can't survive underneath a newly-loaded file), and
+  `text_input_active` (public passthrough of the arm panel's focus state —
+  `main.py` gates global hotkeys *and* computer-keyboard piano input on
+  this, so typing a track name doesn't also quit the app on Escape, toggle
+  playback on Space, or trigger piano notes on Z/X/C...).
+- **`render/slots/properties.py`** (grown) — restores the recording-state
+  indicator (red dot + live elapsed `MM:SS` under the Record button, "(the
+  instrument about to record)" name shown while armed/recording) and the
+  MIDI-input-device list (right column when expanded: icon + name +
+  muted/connected status per source, including the two always-present
+  ones — computer keyboard, on-screen drum pads) that Milestone 3 deferred
+  pending `recorder`/`input/` existing. Also surfaces
+  `app.channel_remap_warnings` as extra rows so the "some tracks share a
+  mute group" edge case (see channel_remap.py above) is visible, not silent.
+- **`render/slots/keyboard.py`** — active-notes union grew a third source:
+  `app.input_notes` (computer-keyboard/hardware piano-role notes), alongside
+  the existing `active_notes` (playback) and `kb_notes` (mouse clicks).
+- **New "Keyboard" top-level menu** (`main.py`, matching the old repo's) —
+  one item, "Computer Keyboard Input" (checkbox), toggling
+  `input_manager.computer_keyboard.muted`; Ctrl+K is the same shortcut the
+  old repo used. Muting releases any currently-held notes
+  (`release_all()`) rather than leaving them stuck sounding.
+- **View > Slots** menu gained a "Drum Pads" entry (`DrumPadSlot`, hidden by
+  default — see above).
+- `main.py`'s event loop now: constructs `InputManager` right after `App`
+  (bound-method callback wiring, see above), calls `.load_settings()` +
+  `.start()` before the loop and `.save_settings()` + `App.shutdown()`
+  (which itself calls `input_manager.stop()`) in `_cleanup()`; routes every
+  event through `input_manager.handle_event()` (gated on `not
+  dashboard.text_input_active`, see above) after `dashboard.
+  handle_panel_event()`; Space now stops an active recording instead of
+  toggling play/pause while `recorder.state == RECORDING` (CLAUDE.md-
+  documented behavior, restored).
+
+### Settings
+
+`settings.py`'s `'recording'` default gained `'quantize_grid': 16` and
+`'quantize_strength': 100` (percent). `'midi_inputs'` (already existed as
+an empty-dict default) is now actually populated by
+`InputManager.save_settings()`/`load_settings()`: `'__computer__'` (muted +
+key_note_map), `'__drum_pads__'` (muted + pad_notes), and one entry per
+currently-known hardware port (muted + channel_roles) — round-tripped and
+tested (`test_input_manager.py`'s
+`test_save_and_load_settings_round_trip`).
+
+### Not done (deliberately deferred — see "Notes for the next session")
+
+Two UI affordances the underlying model/API already fully supports (tested,
+settable via `settings.json` or programmatically) but that have no
+in-app UI yet:
+
+1. **Per-device-per-channel role picker** — Plan Part 3.6 says the
+   properties panel's MIDI-input list should grow a per-channel role
+   picker per device. This session's properties panel shows each device's
+   *mute* status but not a way to change a hardware device's
+   `channel_roles` (piano/drum_pads/ignore per channel) from the UI —
+   `RtMidiInput.channel_roles` is fully functional and tested
+   (`test_input_manager.py`'s `RtMidiInputRoleRoutingTest`), just not
+   editable without hand-editing `settings.json`'s per-port
+   `channel_roles` dict.
+2. **Drum pad remap UI** — `DrumPadInput.set_pad_note()` works and is
+   tested, but `DrumPadSlot` has no click-to-reassign interaction (Plan:
+   "click a pad, then play/pick the source note to reassign it") — pads
+   always show the default GM mapping unless `pad_notes` is edited directly
+   in `settings.json`.
+
+**Update (later same session, user-reported):** the bars-view live-recording
+note overlay originally listed as deferred here was built after all --
+`App._live_notes`/`_live_note_events` + `BarsSlot` drawing them in
+`note_active` color. See "Post-Milestone-5 bugfixes" near the top of this
+file for the full writeup. **Still not done**: the equivalent overlay on
+the *traditional* (grand staff) notation view (the old repo's approach was
+"in-progress notes injected as 16th-note duration, snap to actual duration
+on release" — a fair bit more involved than the bars view's simple
+start/end-tick rectangle, since it has to interact with the engraver's
+chord/rest/beam grouping). The on-screen keyboard and drum-pad slot also
+light up live during recording (via `input_notes`/`drum_notes`), so there
+is live visual feedback outside the bars view too, just not on the
+traditional notation view specifically.
+
+### Test results
+
+- `python -m unittest discover -s tests -v` — **205/205 passing** (124
+  carried forward from Milestone 4 + 81 new: `test_recorder.py` (20),
+  `test_input_manager.py` (23), `test_device_enum.py` (6), 4 new in
+  `tests/test_quantize.py`'s `QuantizeRecordedNoteTest`, 6 new in
+  `tests/test_channel_remap.py` (multi-drum-track / >15-melodic-track
+  warning cases), 7 new in `tests/test_app.py`'s `AppRecordingTest`).
+- **Headless end-to-end smoke test** (throwaway script, not checked in —
+  `SDL_VIDEODRIVER=dummy`, a stub `AudioEngine`, real `App`/`Dashboard`/
+  `SlotManager`/`InputManager` objects, no mocking of app logic): loaded
+  `twinkle.mid` from a temp copy (never mutates the checked-in sample);
+  clicked the Record button (arm panel opens, correct default
+  channel/program from settings); drew a full frame with the arm panel
+  open (exercises `_RecordArmPanel.draw` + the properties/drum-pad slots
+  together); clicked Start (recorder → RECORDING, stub engine → PLAYING,
+  confirming the auto-play-on-record-start behavior); fed two record
+  callback events directly; forced the stub engine to DONE mid-recording
+  and called `App.update()` — confirmed `total_dur` grew and the stub
+  engine's status was *not* reset to READY (the extend-not-reset fix);
+  called `dashboard.stop_recording()` (the same call Space now makes) —
+  confirmed the recorder returned to IDLE, the file gained a 5th track,
+  and the `.work` file was cleaned up; clicked a drum pad down/up — confirmed
+  `app.drum_notes` toggled and `engine.notes_on` received `(9, 36)` (channel
+  9, the pad's default GM note); sent a `K_z` KEYDOWN/KEYUP through
+  `input_manager.handle_event()` — confirmed `app.input_notes` toggled and
+  `engine.notes_on` received `(0, 60)` (the piano preview channel).
+  Separately verified the arm panel's new Quantize Grid/Strength arrow
+  clicks actually change `quantize_grid`/`quantize_strength` (16→8,
+  100→90 after one click each).
+- **Persistent enumerator subprocess** verified directly (not just via the
+  fake-process unit tests): spawned the real child process on this
+  machine, let it run through 2 poll cycles, confirmed valid `[]` JSON
+  lines on stdout with empty stderr — correct, since no MIDI hardware is
+  attached to this dev machine. **Not verified**: real hardware
+  connect/disconnect detection, or the per-device-per-channel routing
+  against an actual combo keys+pads controller — no such hardware was
+  available this session; see "Notes for the next session".
+- **Real-hardware `python main.py`** launched in the background, confirmed
+  still running (not crashed/exited) after 6s, confirmed clean shutdown on
+  `kill` (no lingering python processes afterward — `input_manager.stop()`
+  correctly tears down the persistent enumerator subprocess and, when a
+  device were connected, would tear down its `RtMidiInput` too). Console
+  output was the same single known-benign `wasapi: requested mode cannot
+  be fully satisfied` line as every prior milestone — no new errors/
+  tracebacks from the input-manager/recorder wiring.
+- `git status` — exactly the files listed under "Files touched" implicitly
+  above (all `midivis/input/*.py`, `midivis/midi/recorder.py`,
+  `midivis/render/slots/drum_pad.py`, `tests/test_recorder.py`,
+  `tests/test_input_manager.py`, `tests/test_device_enum.py` new;
+  `main.py`, `midivis/app.py`, `midivis/midi/channel_remap.py`,
+  `midivis/midi/quantize.py`, `midivis/render/dashboard.py`,
+  `midivis/render/slots/__init__.py`, `midivis/render/slots/keyboard.py`,
+  `midivis/render/slots/properties.py`, `midivis/render/theme.py`,
+  `midivis/settings.py`, `tests/test_app.py`, `tests/test_channel_remap.py`,
+  `tests/test_quantize.py` modified) — nothing stray, no leaked
+  `__pycache__`.
+
+### Manual test steps for you to run
+
+1. `python main.py`, load a sample file, click **Record** — the arm panel
+   should open with Channel/Instrument/Type toggle (Melodic/Drum) and the
+   new Quantize Grid/Strength rows; adjust a few, click **Start** —
+   playback should begin automatically if it wasn't already playing.
+2. Play a few notes on your computer keyboard (Z/X/C/V/B/N/M for white
+   keys, S/D/G/H/J for black, Q-row for the octave above) — should be
+   audible and should light up the on-screen keyboard slot.
+3. Press **Space** (or click **Stop Rec**) to stop — the file should
+   reload with a new track containing what you played, at roughly the
+   right tempo-relative position (try recording partway through a file
+   with a tempo change, if any of your `midiTracks/` samples have one, to
+   exercise the tempo-map-aware conversion specifically).
+4. Try quantize strength 100% with a coarse grid (1/8) on a deliberately
+   sloppy take — notes should snap cleanly onto the grid in the piano-roll/
+   notation views afterward. Try strength 0% — confirm timing is
+   untouched (the regression guard).
+5. **View > Slots > Drum Pads** to show the pad grid; click a few pads —
+   should sound a GM drum kit hit and highlight while held. Arm a
+   **Drum**-type recording (Type toggle in the arm panel) and record a few
+   pad hits — should save correctly to a channel-9 track.
+6. **Keyboard menu > Computer Keyboard Input** (or Ctrl+K) — toggle off,
+   confirm Z/X/C etc. no longer play notes; toggle back on.
+7. If you have a USB MIDI keyboard/pad controller handy: plug it in while
+   the app is running — it should be detected within a few seconds (no
+   restart needed) and show up in the expanded Properties panel's MIDI
+   Inputs list as "connected". Play a note on it — should be audible and
+   recordable. If it has a physical sustain pedal, press it during
+   playback of live notes — should audibly sustain (this is the Part 3.7
+   CC64-parity fix; unverified on real hardware this session).
+8. Load a file with >15 simultaneous melodic tracks or multiple drum
+   tracks, if you have one — expand Properties, confirm a ⚠ warning row
+   appears explaining the shared mute group (none of the bundled
+   `midiTracks/` samples happen to hit this edge case, so it's untested
+   against a real file — only via the synthetic `test_channel_remap.py`
+   cases).
 
 ## Post-Milestone-4 enhancement: "note accuracy threshold" setting
 
@@ -616,6 +1215,46 @@ despite exercising the real retry loop. 3 new tests.
 `python -m unittest discover -s tests -v` — 25/25 passing (22 from Bugfix 1 + 3 new).
 
 ## Completed milestones
+5 — Recording + MIDI input. Full detail lives in "Milestone 5 progress" and
+"Post-Milestone-5 bugfixes" near the top of this file; summary:
+- `midi/recorder.py` (new) — tempo-map-aware `Recorder`, fixing the old repo's
+  single-frozen-tempo recording bug.
+- `midi/quantize.py` gained `quantize_recorded_note()` (grid + strength recording
+  quantization) and two classifier fixes found via real user-recorded files:
+  double-dot capping (Milestone 4.5) and restricting triplet candidates to
+  beamable note values only (this milestone — a "whole note triplet" was winning
+  nearest-log-ratio for ordinary ~2.5-2.75 beat notes despite no tuplet bracket
+  ever being rendered).
+- `midi/channel_remap.py` now detects and warns (doesn't auto-split) on >15
+  melodic tracks / multiple drum tracks sharing a mute group.
+- `midivis/input/` (new package) — `InputManager` orchestrating
+  `ComputerKeyboardInput`, `RtMidiInput` (per-channel piano/drum_pads/ignore
+  routing, live CC64 sustain-pedal passthrough), `DrumPadInput`, and
+  `PersistentPortEnumerator` (one long-lived enumeration subprocess instead of
+  one per poll).
+- `notation/engraver.py` fixes: `_beam_groups` no longer beams across a rest
+  that happens to share a beat with two otherwise-adjacent beamable notes;
+  `_find_rests` now generates leading/trailing whole-measure rests for a
+  track's silence before its first note / after its last one, not just gaps
+  between notes.
+- `render/dashboard.py`'s `_RecordArmPanel` (new, themed, with Quantize
+  Grid/Strength controls), `render/slots/drum_pad.py` (new, hidden by default),
+  `render/slots/bars.py` gained a live-recording note overlay, `render/slots/
+  properties.py` restored the recording-state indicator + MIDI-input list.
+- `App` gained `recorder`/`input_manager` plumbing, `arm_recording`/
+  `start_recording`/`stop_recording`/`discard_recording`, extend-not-reset
+  playback past a file's end while recording, and live piano/drum-pad note
+  tracking (`input_notes`/`drum_notes`/`_live_notes`/`_live_note_events`).
+- Deliberately left for later (documented, not blocking, functionally complete
+  without them): a per-device-per-channel role picker UI and a drum-pad remap
+  UI (both have fully working, tested non-UI APIs), and a live-recording
+  overlay on the traditional notation view specifically (bars view has one).
+- Test suite grew from 124 (end of Milestone 4) to 226, across recorder,
+  input-routing, device-enumeration, engraver, quantize, bars-overlay, and
+  track-dropdown regression tests — all passing, confirmed stable across
+  repeated runs. Real-hardware `python main.py` launch/shutdown verified clean
+  after every change.
+
 4 — Notation/transcription + sprite atlas. Done this session:
 - **`assets/fonts/Bravura.otf` + `OFL.txt`** (new, downloaded from
   `steinbergmedia/bravura`'s `master` branch, SIL Open Font License) — see
@@ -1345,41 +1984,96 @@ extending it to `KEYDOWN`/`KEYUP` since no slot needs that yet; Milestone 5's
 computer-keyboard piano input should be the first thing to route through this same
 mechanism rather than adding a third ad hoc block to `main.py`.
 
+## Notes for the next session (superseded by "Milestone 5 progress" above — kept for history)
+~~Start Milestone 5 (Recording + MIDI input) per `FullRewritePlan.md` Part 4 and Part
+3.2/3.6/3.7: tempo-map-aware `midi/recorder.py`...~~ Done this session — see
+"Milestone 5 progress" near the top of this file for what was actually built.
+
+### What's actually left to finish Milestone 5
+
+Everything in Plan Part 4's Milestone 5 bullet list is implemented and tested except
+two UI affordances (the underlying data/API for both is done, tested, and usable via
+`settings.json` — only the in-app *editing* UI is missing):
+
+1. **Per-device-per-channel role picker** in the properties panel's MIDI-input list
+   (Plan Part 3.6). `input/rtmidi_input.py`'s `RtMidiInput.channel_roles: dict[int,
+   str]` already does the actual routing (piano/drum_pads/ignore per channel) and is
+   persisted via `InputManager.save_settings()`/`load_settings()` — it just has no
+   click target in `render/slots/properties.py` yet. A reasonable approach: clicking a
+   hardware-device row in the expanded properties panel could expand it into a list of
+   the channels that device has actually sent something on (don't show all 16 blindly),
+   each with a small role selector (click to cycle piano → drum_pads → ignore →
+   piano, mirroring the arm panel's Melodic/Drum toggle's click-to-cycle style).
+2. **Drum pad remap UI** in `render/slots/drum_pad.py` (Plan Part 3.6: "click a pad,
+   then play/pick the source note to reassign it"). `input/drum_pads.py`'s
+   `DrumPadInput.set_pad_note(pad_index, note)` already does the reassignment and is
+   persisted. A "learn mode" (click a pad to arm it, then the next note-on from any
+   input source — computer keyboard, hardware, or a raw drum-note picker list —
+   reassigns that pad) matches the Plan's wording most directly; a simpler click-to-
+   cycle-through-`GM_DRUM_NOTE_NAMES` would also satisfy the requirement with less
+   code, at the cost of being slower to dial in a specific note.
+
+Neither of these blocks anything else — recording, playback, and the input pipeline
+all work correctly without them; they're purely "can't customize without editing
+settings.json by hand" gaps. If you'd rather treat these as acceptable-for-now and
+move on, the milestone can be considered functionally complete and Status's "Current
+milestone" header updated to close it out; otherwise, pick one of the two approaches
+above and implement directly (no further research needed — both target files/APIs are
+named above).
+
+### Not yet verified against real hardware
+
+No MIDI keyboard or drum-pad controller was connected to the dev machine this session.
+Everything hardware-facing (`RtMidiInput`, the persistent enumerator subprocess, CC64
+live passthrough) is covered by synthetic/unit tests that drive the same code paths a
+real device would (`_callback()` called directly with real MIDI byte tuples,
+`_read_loop()` fed fake JSON lines) plus one direct verification that the enumerator
+subprocess itself runs and reports valid (empty) JSON on this machine — but the actual
+connect/disconnect detection loop, real note-on/off timing, and the CC64-parity fix's
+audible effect have only been reasoned about, not heard. If you have real hardware
+available, Manual test step 7 above (in "Milestone 5 progress") is the one to prioritize.
+
+Nothing from Milestone 4 was left in a partial state at the start of this session --
+`app.engraving`/`midi/quantize.py`/`spelling.py` were kept and built on as intended
+(the recorder's quantization reuses `quantize.py`'s tick-domain math directly, per the
+Milestone 4 notes' own forward-looking guidance).
+
 ## Notes for the next session
-Start Milestone 5 (Recording + MIDI input) per `FullRewritePlan.md` Part 4 and Part
-3.2/3.6/3.7: tempo-map-aware `midi/recorder.py` (replacing the old single-tempo-frozen-
-at-arm() `MidiRecorder`), recording quantization (grid + strength — the *other* half of
-Plan Part 3.2's quantization sidebar that this session deliberately deferred; see this
-session's Deviations for exactly why it wasn't built yet and what it needs:
-`midi/quantize.py`'s existing `classify_duration`/`split_across_barlines` are already
-there for it to reuse, it just needs a new grid-snap-with-strength function operating on
-recorded ticks directly, plus the actual recorder to call it from), persistent-process
-MIDI device enumeration (replacing the fresh-subprocess-per-poll model — packaging
-landmine called out in Plan Part 2), hardware sustain-pedal (CC64) live passthrough
-parity with the computer-keyboard path, channel-remap edge-case fixes (>15 melodic
-tracks, multiple simultaneous drum tracks — `midi/channel_remap.py`'s module docstring
-already flags these as the deliberately-deferred gaps from Milestone 3), per-device-
-per-channel input routing (`input/manager.py`, replacing the half-built `ChannelAction`
-model), and drum pad input + a new `render/slots/drum_pad.py` view.
 
-Reference material in the old `MidiVis` repo for Milestone 5: `midi_recorder.py` (the
-whole `MidiRecorder` class — arm/record/save state machine, the `.work`-file safety
-copy pattern) and `midi_input.py` (subprocess-isolated USB enumeration, the
-`ChannelAction` model, sustain-pedal handling for the computer-keyboard path to mirror
-for hardware input). `midi_instruments.GM_DRUM_NOTE_NAMES` (already ported to
-`midivis/midi/instruments.py` in Milestone 3) is the source for the default GM drum-pad
-mapping Plan Part 3.6 calls for.
+Start Milestone 6 (Sequencer backend) per `FullRewritePlan.md` Part 4 and Part 3.1/3.8:
+build `SequencerBackend` behind the existing `AudioEngine` protocol (`midivis/audio/
+engine.py`) as a sample-accurate alternative to `FluidPlayerBackend`, wire the
+`audio.backend` settings switch so either backend can be selected, and validate the two
+side-by-side on the same file (Plan's own Verification section: "flip `audio.backend` in
+settings and confirm both play the same file identically"). The Plan explicitly flags
+this as the milestone most likely to need iteration/spikes -- if it runs long, stopping
+mid-milestone with Status recording exactly what's left is expected, not a problem.
 
-`render/widgets/text_input.py`'s `TextInput` (built in Milestone 3, unused since then)
-is specifically for this milestone's record-arm panel — use it directly rather than
-re-rolling cursor/editing logic.
+Cross-platform groundwork (Plan Part 3.8) rides along with this milestone: `sounddevice`/
+PortAudio is the suggested audio path for `SequencerBackend` specifically because it's
+inherently cross-platform (WASAPI/ASIO/DirectSound/CoreAudio/ALSA/PulseAudio/JACK),
+unlike `FluidPlayerBackend`'s Windows-only ctypes driver chain -- building the new
+backend on `sounddevice` from the start is the highest-leverage portability decision
+available, not a separate pass to bolt on afterward.
 
-Nothing from Milestone 4 is left in a partial state — no cleanup needed before
-starting. `app.engraving` (built once in `App.load()`) and `midi/quantize.py`/
-`spelling.py` should be kept and built on, not rebuilt — the recorder's quantization
-needs the same tick-domain math `quantize.py` already has, and any future notation
-polish should extend `notation/engraver.py` rather than duplicate its chord/rest/beam
-grouping elsewhere.
+Reference material in the old `MidiVis` repo: none directly -- the old repo never had a
+second backend, so this is new design space, not a port. `fluid_player.py` (this repo,
+not the old one) is still the right reference for *behavioral parity* expectations
+(play/pause/seek-while-paused/seek-while-playing/song-end semantics the new backend must
+match from `AudioEngine`'s caller's point of view), even though its actual implementation
+(ctypes into FluidSynth) is irrelevant to how `SequencerBackend` will work internally.
+
+Two small UI gaps carried forward from Milestone 5 (not blocking, pick up whenever
+convenient -- see "What's actually left to finish Milestone 5" above for exactly what
+each needs): the properties panel's per-device-per-channel role picker, and
+`DrumPadSlot`'s click-to-remap interaction. Also still open: the traditional
+(notation) view's live-recording overlay (bars view has one; traditional view doesn't
+yet -- see "Post-Milestone-5 bugfixes" above for why it's more involved).
+
+Nothing from Milestone 5 is left in a partial, untested, or half-working state --
+every module and UI surface described in "Milestone 5 progress" above was verified
+working (either automated tests or direct manual/headless verification) before this
+session's work was considered done.
 
 ---
 

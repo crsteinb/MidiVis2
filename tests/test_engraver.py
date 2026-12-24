@@ -125,6 +125,33 @@ class RestsTest(unittest.TestCase):
         self.assertEqual(len(eng.rests), 1)
         self.assertEqual(eng.rests[0].staff, 'treble')
 
+    def test_leading_silence_before_the_first_note_produces_a_whole_rest(self):
+        # Reported: a track that doesn't start until later in the piece
+        # showed nothing at all for its silent measures instead of rests.
+        tm = _tempo_map(ticks_per_beat=480)   # measure = 1920 ticks in 4/4
+        notes = [NoteEvent(1920, 2400, 60, 100, 0, 0)]   # first note starts at measure 2
+        eng = engrave(notes, tm, (4, 4), 'C major')
+        self.assertEqual(len(eng.rests), 1)
+        self.assertEqual(eng.rests[0].start_tick, 0)
+        self.assertEqual(eng.rests[0].end_tick, 1920)
+        self.assertEqual(eng.rests[0].rest_type, 'whole')
+
+    def test_trailing_silence_after_a_tracks_last_note_fills_to_the_end_of_the_piece(self):
+        tm = _tempo_map(ticks_per_beat=480)
+        notes = [
+            NoteEvent(0, 480, 60, 100, 0, 0),        # track 0 -- one early note, then silent
+            NoteEvent(1920, 3840, 60, 100, 0, 1),    # track 1 -- defines how long the piece actually is
+        ]
+        eng = engrave(notes, tm, (4, 4), 'C major')
+        track0_rests = [(r.start_tick, r.end_tick) for r in eng.rests if r.track_id == 0]
+        self.assertIn((1920, 3840), track0_rests)
+
+    def test_a_track_spanning_the_whole_piece_gets_no_leading_or_trailing_rests(self):
+        tm = _tempo_map(ticks_per_beat=480)
+        notes = [NoteEvent(0, 480, 60, 100, 0, 0)]
+        eng = engrave(notes, tm, (4, 4), 'C major')
+        self.assertEqual(eng.rests, [])
+
 
 class BeamGroupsTest(unittest.TestCase):
     def test_consecutive_eighth_notes_in_one_beat_are_beamed(self):
@@ -151,6 +178,33 @@ class BeamGroupsTest(unittest.TestCase):
         ]
         eng = engrave(notes, tm, (4, 4), 'C major')
         self.assertEqual(eng.beam_groups, [])
+
+    def test_a_rest_between_two_beamable_notes_in_the_same_beat_breaks_the_beam(self):
+        # Reported (with a screenshot): two 32nd notes beamed together even
+        # though an eighth rest sat between them, because the old bucketing
+        # only checked "same beat" and never looked at what -- if anything
+        # -- actually happened between two candidate notes.
+        tm = _tempo_map(ticks_per_beat=480)
+        notes = [
+            NoteEvent(0, 120, 60, 100, 0, 0),      # sixteenth
+            NoteEvent(360, 480, 62, 100, 0, 0),    # sixteenth, same beat (0) as the first,
+        ]                                          # but a 240-tick gap -> an eighth rest
+        eng = engrave(notes, tm, (4, 4), 'C major')
+        self.assertEqual(len(eng.rests), 1)
+        self.assertEqual(eng.beam_groups, [])
+
+    def test_small_natural_gap_with_no_printed_rest_still_beams(self):
+        # The fix must not over-correct: an ordinary small performance gap
+        # too small to warrant its own rest should still beam normally.
+        tm = _tempo_map(ticks_per_beat=480)
+        notes = [
+            NoteEvent(0, 200, 60, 100, 0, 0),
+            NoteEvent(240, 480, 62, 100, 0, 0),   # 40-tick gap -- well under the rest threshold
+        ]
+        eng = engrave(notes, tm, (4, 4), 'C major')
+        self.assertEqual(eng.rests, [])
+        self.assertEqual(len(eng.beam_groups), 1)
+        self.assertEqual(len(eng.beam_groups[0]), 2)
 
 
 class NoteAccuracyThresholdTest(unittest.TestCase):

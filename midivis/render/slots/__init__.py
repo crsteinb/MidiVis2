@@ -1,4 +1,5 @@
 from midivis.render.slots.bars import BarsSlot
+from midivis.render.slots.drum_pad import DrumPadSlot
 from midivis.render.slots.keyboard import KeyboardSlot
 from midivis.render.slots.properties import PropertiesSlot
 from midivis.render.slots.sheet_slot import SheetSlot
@@ -8,6 +9,6 @@ from midivis.render.slots.timeline import TimelineSlot
 from midivis.render.slots.traditional import TraditionalSlot
 
 __all__ = [
-    'BarsSlot', 'KeyboardSlot', 'PropertiesSlot', 'SheetSlot',
+    'BarsSlot', 'DrumPadSlot', 'KeyboardSlot', 'PropertiesSlot', 'SheetSlot',
     'SlotBase', 'SlotManager', 'TimelineSlot', 'TraditionalSlot',
 ]

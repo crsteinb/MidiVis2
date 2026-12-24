@@ -48,6 +48,21 @@ _BASE_TYPES = [
 # classifier falls back to the musically ordinary whole/dotted-half instead.
 _DOT_MULT = {0: 1.0, 1: 1.5}
 
+# Only sub-beat durations get a triplet candidate — in practice, whole/
+# half/quarter-note triplets are vanishingly rare, and `render/slots/
+# traditional.py` draws no tuplet bracket/number at all for *any* note, so
+# a "whole note triplet" (2.667 beats) candidate only ever misleads: for an
+# ordinary, imprecisely-performed note around 2.5-2.75 beats, it can
+# out-compete a dotted half (3.0 beats, the musically ordinary reading) by
+# raw log-ratio distance, producing a plain whole notehead that looks like
+# it should fill the whole measure but is actually only ~65% of one long --
+# exactly the "closest fit but implausible" trap the double-dot cap above
+# already exists to avoid, for the same underlying reason. Restricting
+# triplets to the same note values this app can actually beam keeps the
+# classifier from ever reaching for one as a "nearest fit" guess for
+# ordinary recorded timing noise at the whole/half/quarter level.
+_TRIPLET_ELIGIBLE = {'eighth', 'sixteenth', 'thirty_second'}
+
 # Default "traditional note accuracy threshold" — see snap_note_span.
 DEFAULT_SNAP_GRID = 32
 
@@ -69,7 +84,8 @@ def classify_duration(beats: float) -> DurationClass:
     for name, base in _BASE_TYPES:
         for dots, mult in _DOT_MULT.items():
             candidates.append((name, dots, None, base * mult))
-        candidates.append((name, 0, (3, 2), base * 2.0 / 3.0))   # triplet
+        if name in _TRIPLET_ELIGIBLE:
+            candidates.append((name, 0, (3, 2), base * 2.0 / 3.0))   # triplet
     best = min(candidates, key=lambda c: abs(math.log(c[3] / beats)))
     return DurationClass(note_type=best[0], dots=best[1], tuplet=best[2])
 
@@ -140,6 +156,47 @@ def quantize_duration_ticks(duration_ticks: int, ticks_per_beat: int, subdivisio
     '''
     step = max(1, ticks_per_beat // subdivision)
     return max(step, round(duration_ticks / step) * step)
+
+
+# Recording quantization defaults (Plan Part 3.2's "grid + strength" sidebar,
+# Milestone 5). Distinct from DEFAULT_SNAP_GRID above: that one is a
+# display-only notation transform re-applied every engrave; this one
+# permanently rewrites the saved take's tick data once, at stop_and_save()
+# time (see midi/recorder.py).
+DEFAULT_RECORD_GRID = 16
+DEFAULT_RECORD_STRENGTH = 1.0   # 0.0 (off) .. 1.0 (hard snap)
+
+
+def quantize_recorded_note(onset_tick: int, duration_ticks: int, ticks_per_beat: int,
+                            grid_denominator: int, strength: float) -> tuple[int, int]:
+    '''Pull a recorded note's onset -- and, separately, its duration -- toward
+    the nearest point on a fixed grid, by `strength` (0.0 = untouched, 1.0 =
+    hard-snapped exactly onto the grid; values between pull partway there,
+    preserving some human feel). This is the "grid + strength" recording
+    quantization Plan Part 3.2 calls for: fixes "bar view tends to have
+    unaligned bars" by correcting live-played timing drift in the actually
+    *saved* note data, unlike `snap_note_span` above (a notation-page-only
+    display transform that never touches saved ticks).
+
+    The onset and duration are snapped independently rather than snapping the
+    note's absolute end tick -- a note that's dragged slightly later by onset
+    quantization keeps the *length* it would have had anyway (e.g. an
+    intended eighth note stays an eighth note), rather than inheriting
+    whatever the onset shift happened to leave behind.
+
+    `grid_denominator=0` or `strength<=0` disables quantization entirely and
+    returns the input unchanged -- this is the "0% strength leaves timing
+    untouched" regression guard the Plan's Verification section calls for.
+    '''
+    if not grid_denominator or strength <= 0:
+        return onset_tick, duration_ticks
+    strength = min(1.0, strength)
+    step = max(1, (ticks_per_beat * 4) // grid_denominator)
+    target_onset = round(onset_tick / step) * step
+    target_duration = max(step, round(duration_ticks / step) * step)
+    new_onset = onset_tick + round((target_onset - onset_tick) * strength)
+    new_duration = max(1, duration_ticks + round((target_duration - duration_ticks) * strength))
+    return new_onset, new_duration
 
 
 def measure_ticks(ticks_per_beat: int, time_sig: tuple[int, int]) -> int:

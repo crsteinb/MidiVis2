@@ -111,48 +111,69 @@ def _group_chords(note_events: list[NoteEvent], staff_of: StaffOf,
 
 def _find_rests(chords: dict[tuple[int, str, int], list[NoteEvent]],
                  ticks_per_beat: int, time_sig: tuple[int, int],
-                 tempo_map: TempoMap) -> list[EngravedRest]:
-    '''Gaps between consecutive chords in each (staff, track) lane, same
-    "gap bigger than ~half a beat" heuristic as the old `_find_rests` —
-    what's actually new is that the *duration* of each rest found this way
-    is run through quantize.classify_duration + split_across_barlines
-    instead of a fixed beats-count threshold, and a rest spanning a barline
-    is correctly split into tied... rests don't tie, but they do need one
-    glyph per measure rather than one oversized rest overrunning the line.
+                 tempo_map: TempoMap, total_ticks: int) -> list[EngravedRest]:
+    '''Gaps in each (staff, track) lane, same "gap bigger than ~half a beat"
+    heuristic as the old `_find_rests` — what's actually new is that the
+    *duration* of each rest found this way is run through
+    quantize.classify_duration + split_across_barlines instead of a fixed
+    beats-count threshold (a rest spanning a barline is correctly split
+    into one glyph per measure rather than one oversized rest overrunning
+    the line), and that gaps are found *including* before a lane's first
+    note and after its last note (not just *between* notes) — a track that
+    doesn't start playing until measure 5, or stops before the piece ends,
+    needs whole-measure rests for the measures it's silent for just as much
+    as a mid-piece gap does. `total_ticks` (the whole piece's last tick,
+    across every track) is what bounds the trailing gap; without it a
+    track's own last note would look like "the end", silently hiding
+    exactly the empty-measures-at-the-end case this exists to fix.
     '''
     lanes: dict[tuple[str, int], list[tuple[int, int]]] = {}
     for (start_tick, staff, track_id), members in chords.items():
         end_tick = start_tick + max(m.end_tick - m.start_tick for m in members)
         lanes.setdefault((staff, track_id), []).append((start_tick, end_tick))
 
+    def _add_rest_span(rests, staff, track_id, gap_start, gap_end):
+        for seg_start, seg_end in quantize.split_across_barlines(gap_start, gap_end, ticks_per_beat, time_sig):
+            q_ticks = quantize.quantize_duration_ticks(seg_end - seg_start, ticks_per_beat)
+            dc = quantize.classify_duration(q_ticks / ticks_per_beat)
+            rests.append(EngravedRest(
+                start_tick=seg_start, end_tick=seg_end,
+                start_s=tempo_map.ticks_to_seconds(seg_start),
+                end_s=tempo_map.ticks_to_seconds(seg_end),
+                staff=staff, track_id=track_id, rest_type=dc.note_type, dots=dc.dots))
+
     min_gap = int(ticks_per_beat * 0.45)
     rests: list[EngravedRest] = []
     for (staff, track_id), spans in lanes.items():
         spans.sort()
-        t = spans[0][0]
+        t = 0   # leading silence from the very start of the piece, not this lane's own first note
         for s, e in spans:
             if s - t > min_gap:
-                for seg_start, seg_end in quantize.split_across_barlines(t, s, ticks_per_beat, time_sig):
-                    q_ticks = quantize.quantize_duration_ticks(seg_end - seg_start, ticks_per_beat)
-                    dc = quantize.classify_duration(q_ticks / ticks_per_beat)
-                    rests.append(EngravedRest(
-                        start_tick=seg_start, end_tick=seg_end,
-                        start_s=tempo_map.ticks_to_seconds(seg_start),
-                        end_s=tempo_map.ticks_to_seconds(seg_end),
-                        staff=staff, track_id=track_id, rest_type=dc.note_type, dots=dc.dots))
+                _add_rest_span(rests, staff, track_id, t, s)
             t = max(t, e)
+        if total_ticks - t > min_gap:   # trailing silence to the end of the piece
+            _add_rest_span(rests, staff, track_id, t, total_ticks)
     return rests
 
 
 _BEAMABLE = {'eighth', 'sixteenth', 'thirty_second'}
 
 
-def _beam_groups(notes: list[EngravedNote], ticks_per_beat: int,
+def _beam_groups(notes: list[EngravedNote], rests: list[EngravedRest], ticks_per_beat: int,
                    time_sig: tuple[int, int]) -> list[list[int]]:
     '''Bucket consecutive beamable notes sharing a (staff, track, measure,
     beat) into beam groups, same bucketing key as the old
     `_draw_beam_group`'s caller, just computed from exact ticks instead of
     `start_t % (beat_dur * time_sig[0])` float arithmetic.
+
+    A beat-wide bucket alone isn't enough: two beamable notes can share a
+    beat with a rest sitting between them (e.g. an eighth rest squeezed
+    between two sixteenths that both happen to fall inside one beat), and a
+    beam physically cannot run across a rest — there's no note there to
+    connect. Each bucket is therefore split into maximal runs wherever a
+    rest's start falls inside the gap between two consecutive notes, so
+    "same beat" only becomes one beam group when nothing silent interrupts
+    it.
     '''
     beat_ticks = ticks_per_beat
     measure_beats = time_sig[0]
@@ -165,7 +186,28 @@ def _beam_groups(notes: list[EngravedNote], ticks_per_beat: int,
         beat_idx = beat_idx_total % measure_beats
         key = (n.staff, n.track_id, measure_idx, beat_idx)
         buckets.setdefault(key, []).append(i)
-    return [idxs for idxs in buckets.values() if len(idxs) >= 2]
+
+    rests_by_lane: dict[tuple[str, int], list[EngravedRest]] = {}
+    for r in rests:
+        rests_by_lane.setdefault((r.staff, r.track_id), []).append(r)
+
+    groups: list[list[int]] = []
+    for (staff, track_id, _measure_idx, _beat_idx), idxs in buckets.items():
+        idxs.sort(key=lambda i: notes[i].start_tick)
+        lane_rests = rests_by_lane.get((staff, track_id), ())
+        run = [idxs[0]]
+        for prev_i, cur_i in zip(idxs, idxs[1:]):
+            prev_end, cur_start = notes[prev_i].end_tick, notes[cur_i].start_tick
+            interrupted = any(prev_end <= r.start_tick < cur_start for r in lane_rests)
+            if interrupted:
+                if len(run) >= 2:
+                    groups.append(run)
+                run = [cur_i]
+            else:
+                run.append(cur_i)
+        if len(run) >= 2:
+            groups.append(run)
+    return groups
 
 
 def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
@@ -192,8 +234,9 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
             for ne in note_events
         ]
 
+    total_ticks = max((ne.end_tick for ne in note_events), default=0)
     chords = _group_chords(note_events, staff_of, ticks_per_beat)
-    rests = _find_rests(chords, ticks_per_beat, time_sig, tempo_map)
+    rests = _find_rests(chords, ticks_per_beat, time_sig, tempo_map, total_ticks)
 
     notes: list[EngravedNote] = []
     for (start_tick, staff, track_id), members in sorted(chords.items()):
@@ -212,7 +255,7 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
                 note_type=dc.note_type, dots=dc.dots, tuplet=dc.tuplet,
                 tie_prev=(i > 0), tie_next=(i < len(segments) - 1)))
 
-    beam_groups = _beam_groups(notes, ticks_per_beat, time_sig)
+    beam_groups = _beam_groups(notes, rests, ticks_per_beat, time_sig)
     return Engraving(notes=notes, rests=rests, beam_groups=beam_groups)
 
 
