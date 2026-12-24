@@ -1,8 +1,11 @@
 import os
+import shutil
+import tempfile
 import unittest
 
 from midivis.app import App
 from midivis.audio.engine import PlayerStatus
+from midivis.midi.recorder import RecordState
 
 _SAMPLE = os.path.join(os.path.dirname(__file__), '..', 'midiTracks', 'twinkle.mid')
 
@@ -197,6 +200,121 @@ class AppKeyboardPassthroughTest(unittest.TestCase):
         app.kb_note_off(60)
         self.assertNotIn(60, app.kb_notes)
         self.assertIn((0, 60), engine.notes_off)
+
+
+class AppRecordingTest(unittest.TestCase):
+    '''Recorder integration -- arm/start/discard/stop_recording delegate
+    correctly and update() extends total_dur/measure_times instead of
+    resetting to 0 while a recording is in progress past the file's end
+    (CLAUDE.md-documented behavior carried forward from the old app).
+    '''
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self._tmpdir.name, 'twinkle.mid')
+        shutil.copy2(_SAMPLE, self.path)
+        self.engine = _StubEngine()
+        self.app = App(self.engine)
+        self.app.load(self.path)
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_arm_start_discard_round_trip_leaves_no_work_file(self):
+        self.assertTrue(self.app.arm_recording('Take 1', channel=1, program=0))
+        self.assertEqual(self.app.recorder.state, RecordState.ARMED)
+        self.app.start_recording()
+        self.assertEqual(self.app.recorder.state, RecordState.RECORDING)
+        self.assertTrue(self.engine.status == PlayerStatus.PLAYING)   # auto-started playback
+        self.app.discard_recording()
+        self.assertEqual(self.app.recorder.state, RecordState.IDLE)
+        self.assertFalse(os.path.isfile(self.path + '.work'))
+
+    def test_arm_fails_when_nothing_loaded(self):
+        app = App(self.engine)
+        self.assertFalse(app.arm_recording('Take 1', channel=0, program=0))
+
+    def test_stop_recording_saves_and_reloads_with_new_track(self):
+        n_tracks_before = len(self.app.tracks)
+        self.app.arm_recording('My Take', channel=1, program=0)
+        self.app.start_recording()
+        self.app._on_record_note_on(60, 100, 1)
+        self.app._on_record_note_off(60, 0, 1)
+        self.assertTrue(self.app.stop_recording())
+        self.assertEqual(self.app.recorder.state, RecordState.IDLE)
+        self.assertEqual(len(self.app.tracks), n_tracks_before + 1)
+
+    def test_update_extends_total_dur_instead_of_resetting_while_recording(self):
+        self.app.arm_recording('Take 1', channel=1, program=0)
+        self.app.start_recording()
+        original_total_dur = self.app.total_dur
+        self.engine.status = PlayerStatus.DONE
+        self.engine.clock = original_total_dur
+        self.app.update()
+        self.assertGreater(self.app.total_dur, original_total_dur)
+        self.assertEqual(self.engine.status, PlayerStatus.DONE)   # not reset to READY
+        self.app.discard_recording()
+
+    def test_input_note_on_off_bypass_player_and_track_input_notes(self):
+        self.app.input_note_on(60)
+        self.assertIn(60, self.app.input_notes)
+        self.assertIn((0, 60), self.engine.notes_on)
+        self.app.input_note_off(60)
+        self.assertNotIn(60, self.app.input_notes)
+
+    def test_drum_note_on_off_use_the_drum_channel(self):
+        self.app.drum_note_on(38)
+        self.assertIn(38, self.app.drum_notes)
+        self.assertIn((9, 38), self.engine.notes_on)
+        self.app.drum_note_off(38)
+        self.assertNotIn(38, self.app.drum_notes)
+
+    def test_preview_instrument_updates_display_name_and_restore_resets_it(self):
+        self.app.preview_instrument(channel=1, program=40, is_drum=False)
+        self.assertIn('Violin', self.app._rec_preview_name)
+        self.app.restore_preview()
+        self.assertNotIn('Violin', self.app._rec_preview_name)
+
+    def test_live_note_overlay_tracks_held_and_released_notes_in_elapsed_seconds(self):
+        # Regression: the bars view showed nothing while actively recording
+        # (only after stop_and_save + reload) -- App._live_notes/
+        # _live_note_events are what the bars view now draws from live.
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.app.start_recording()
+        self.engine.clock = 10.0
+
+        self.app._on_record_note_on(64, 100, 1)
+        self.assertEqual(self.app._live_notes, {(64, 1): (10.0, 100)})
+        self.assertEqual(self.app._live_note_events, [])
+
+        self.engine.clock = 10.4
+        self.app._on_record_note_off(64, 0, 1)
+        self.assertEqual(self.app._live_notes, {})
+        self.assertEqual(self.app._live_note_events, [(10.0, 10.4, 64, 100)])
+        self.app.discard_recording()
+
+    def test_arm_recording_clears_any_leftover_live_notes_from_a_prior_pass(self):
+        self.app._live_notes = {(60, 0): (1.0, 100)}
+        self.app._live_note_events = [(0.0, 1.0, 60, 100)]
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.assertEqual(self.app._live_notes, {})
+        self.assertEqual(self.app._live_note_events, [])
+        self.app.discard_recording()
+
+    def test_discard_recording_clears_live_notes(self):
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.app.start_recording()
+        self.app._on_record_note_on(64, 100, 1)
+        self.app.discard_recording()
+        self.assertEqual(self.app._live_notes, {})
+        self.assertEqual(self.app._live_note_events, [])
+
+    def test_loading_a_file_clears_any_leftover_live_notes(self):
+        self.app._live_notes = {(60, 0): (1.0, 100)}
+        self.app._live_note_events = [(0.0, 1.0, 60, 100)]
+        self.app.load(self.path)
+        self.assertEqual(self.app._live_notes, {})
+        self.assertEqual(self.app._live_note_events, [])
 
 
 class ActiveNotesOverlapTest(unittest.TestCase):

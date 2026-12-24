@@ -19,10 +19,13 @@ from midivis import settings as cfg
 from midivis.app import App
 from midivis.audio import setup as audio_setup
 from midivis.audio.fluid_player import FluidPlayerBackend
+from midivis.input.manager import InputManager
 from midivis.midi import quantize
+from midivis.midi.recorder import RecordState
 from midivis.render import fonts as fonts_mod
 from midivis.render.dashboard import Dashboard
-from midivis.render.slots import KeyboardSlot, PropertiesSlot, SheetSlot, SlotManager, TimelineSlot
+from midivis.render.slots import (
+    DrumPadSlot, KeyboardSlot, PropertiesSlot, SheetSlot, SlotManager, TimelineSlot)
 from midivis.render.theme import get_theme
 from midivis.render.widgets.menu import MenuBar, MenuItem, TopMenu
 
@@ -79,13 +82,26 @@ def run() -> None:
     app.notation_snap_grid = user_settings.get('notation', {}).get(
         'snap_grid', quantize.DEFAULT_SNAP_GRID)
 
+    # Milestone 5: MIDI input (computer keyboard / hardware / on-screen drum
+    # pads) all route through one InputManager, which needs bound methods on
+    # `app` as callbacks -- so it's constructed after App rather than
+    # injected into it the way `engine` is.
+    app.input_manager = InputManager(
+        piano_note_on=app.input_note_on, piano_note_off=app.input_note_off,
+        drum_note_on=app.drum_note_on, drum_note_off=app.drum_note_off,
+        cc_callback=app.live_cc)
+    app.input_manager.load_settings(user_settings)
+    app.input_manager.start()
+
     dashboard = Dashboard(left_w=LEFT_W, menu_h=MENU_H)
     slot_manager = SlotManager([
         TimelineSlot(),
         SheetSlot(),
         KeyboardSlot(),
+        DrumPadSlot(),
         PropertiesSlot(),
     ])
+    slot_manager.toggle_visible('drum_pads')   # opt-in via View > Slots, not shown by default
 
     def _file_items() -> list[MenuItem]:
         recent = user_settings.get('recent_files', [])
@@ -108,6 +124,10 @@ def run() -> None:
             MenuItem('note_accuracy', 'Note Accuracy', submenu_fn=_note_accuracy_items),
         ]
 
+    def _keyboard_items() -> list[MenuItem]:
+        muted = app.input_manager.computer_keyboard.muted if app.input_manager else False
+        return [MenuItem('kb_toggle', 'Computer Keyboard Input', checked=not muted)]
+
     def _theme_items() -> list[MenuItem]:
         current = user_settings.get('theme', 'dark')
         return [
@@ -128,8 +148,8 @@ def run() -> None:
                 for value, label in _SNAP_GRID_OPTIONS]
 
     def _slots_items() -> list[MenuItem]:
-        entries = [('timeline', 'Timeline'), ('sheet', 'Sheet'),
-                   ('keyboard', 'Keyboard'), ('properties', 'Properties')]
+        entries = [('timeline', 'Timeline'), ('sheet', 'Sheet'), ('keyboard', 'Keyboard'),
+                   ('drum_pads', 'Drum Pads'), ('properties', 'Properties')]
         return [MenuItem(f'slot_toggle:{sid}', label, checked=slot_manager.is_visible(sid))
                 for sid, label in entries]
 
@@ -143,9 +163,13 @@ def run() -> None:
         # widens Color Theme/Slots too -- harmless, just some empty space
         # to the right of their short labels.
         TopMenu('view', 'View', _view_items, width=200, submenu_width=210),
+        TopMenu('keyboard', 'Keyboard', _keyboard_items, width=220),
     ], height=MENU_H)
 
     def _cleanup() -> None:
+        if app.input_manager:
+            app.input_manager.save_settings(user_settings)
+            cfg.save(user_settings)
         app.shutdown()
 
     import atexit
@@ -160,7 +184,7 @@ def run() -> None:
 
     while running:
         mouse_pos = pygame.mouse.get_pos()
-        dashboard.update(mouse_pos)
+        dashboard.update(mouse_pos, app)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -195,6 +219,13 @@ def run() -> None:
             if action and action.startswith('slot_toggle:'):
                 slot_manager.toggle_visible(action[len('slot_toggle:'):])
                 continue
+            if action == 'kb_toggle':
+                if app.input_manager:
+                    ck = app.input_manager.computer_keyboard
+                    ck.muted = not ck.muted
+                    if ck.muted:
+                        ck.release_all()
+                continue
             if action == 'consumed':
                 continue
 
@@ -204,17 +235,34 @@ def run() -> None:
                 menu_open=menu.is_open,
             )
 
-            if event.type == pygame.KEYDOWN:
+            # Global hotkeys are suppressed while the record-arm panel's
+            # track-name field has focus -- otherwise Escape/Space typed
+            # into the name would quit the app / toggle playback instead of
+            # being ordinary text (dashboard.handle_panel_event, called
+            # below, is what actually applies the keystroke to the field).
+            if event.type == pygame.KEYDOWN and not dashboard.text_input_active:
                 if event.key == pygame.K_ESCAPE:
                     running = False
                 elif event.key == pygame.K_SPACE and app.loaded:
-                    app.pause() if app.playing else app.play()
+                    if app.recorder.state == RecordState.RECORDING:
+                        dashboard.stop_recording(app, user_settings)
+                    else:
+                        app.pause() if app.playing else app.play()
                 elif event.key == pygame.K_o and pygame.key.get_mods() & pygame.KMOD_CTRL:
                     path = _open_file_dialog()
                     if path:
                         dashboard.load_file(app, user_settings, path)
+                elif event.key == pygame.K_k and pygame.key.get_mods() & pygame.KMOD_CTRL:
+                    if app.input_manager:
+                        ck = app.input_manager.computer_keyboard
+                        ck.muted = not ck.muted
+                        if ck.muted:
+                            ck.release_all()
 
             dashboard.handle_panel_event(event, app, user_settings, menu)
+
+            if app.input_manager and not dashboard.text_input_active:
+                app.input_manager.handle_event(event)
 
         seek_delta = slot_manager.take_seek_delta()
         if seek_delta:

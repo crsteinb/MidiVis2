@@ -21,6 +21,13 @@ _DEFAULTS = {
     'recording': {
         'channel': 0,
         'program': 0,
+        # "Grid + strength" recording quantization (Plan Part 3.2 / Milestone
+        # 5) -- fixes live-played takes drifting off the bar grid.
+        # quantize_grid names the grid like a note value (16 = nearest 1/16
+        # note, 0 = off); quantize_strength is a 0-100 percent dial (100% =
+        # hard snap, 0% = untouched). See midi/quantize.quantize_recorded_note.
+        'quantize_grid': 16,
+        'quantize_strength': 100,
     },
     'audio': {
         'fluidsynth_bin': '',  # folder containing libfluidsynth-3.dll

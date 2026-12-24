@@ -1,8 +1,8 @@
 import unittest
 
 from midivis.midi.quantize import (
-    classify_duration, measure_ticks, quantize_duration_ticks, snap_note_span, snap_tick,
-    split_across_barlines)
+    classify_duration, measure_ticks, quantize_duration_ticks, quantize_recorded_note,
+    snap_note_span, snap_tick, split_across_barlines)
 
 
 class ClassifyDurationTest(unittest.TestCase):
@@ -45,6 +45,28 @@ class ClassifyDurationTest(unittest.TestCase):
     def test_zero_or_negative_duration_does_not_crash(self):
         dc = classify_duration(0.0)
         self.assertIsInstance(dc.note_type, str)
+
+    def test_whole_note_triplet_is_never_guessed_for_an_ordinary_short_note(self):
+        # Reported (with screenshots): a note performed at ~2.5-2.75 beats
+        # (well short of a real 4-beat whole note) was classified as a plain
+        # 'whole' note with a hidden (3, 2) tuplet flag -- "whole-note
+        # triplet" (2.667 beats) was the *nearest* log-ratio candidate, but
+        # the renderer draws no tuplet bracket at all, so it just looked
+        # like an ordinary whole note that visually should fill the entire
+        # measure while only sounding for ~65% of it. A dotted half (3.0
+        # beats) is both closer to the real duration and not misleadingly
+        # invisible.
+        for beats in (2.5, 2.6, 2.667, 2.75):
+            dc = classify_duration(beats)
+            self.assertIsNone(dc.tuplet, f'beats={beats} got a tuplet flag: {dc}')
+            self.assertNotEqual(dc.note_type, 'whole', f'beats={beats} classified as whole: {dc}')
+
+    def test_eighth_sixteenth_and_32nd_triplets_are_still_available(self):
+        # The fix must not remove triplets where they're actually used and
+        # actually beamed -- only whole/half/quarter triplets are excluded.
+        self.assertEqual(classify_duration(0.5 * 2 / 3).tuplet, (3, 2))    # eighth triplet
+        self.assertEqual(classify_duration(0.25 * 2 / 3).tuplet, (3, 2))   # sixteenth triplet
+        self.assertEqual(classify_duration(0.125 * 2 / 3).tuplet, (3, 2))  # 32nd triplet
 
 
 class SnapTickTest(unittest.TestCase):
@@ -140,6 +162,48 @@ class SplitAcrossBarlinesTest(unittest.TestCase):
         self.assertEqual(segs[-1][1], 5000)
         for (_, end), (start2, _) in zip(segs, segs[1:]):
             self.assertEqual(end, start2)
+
+
+class QuantizeRecordedNoteTest(unittest.TestCase):
+    # tpb=96 -> a 16th-note grid step is 96*4/16 = 24 ticks.
+
+    def test_zero_strength_leaves_timing_completely_untouched(self):
+        # The Plan's own verification bullet: "confirm a strength of 0%
+        # leaves timing untouched" -- a regression guard against
+        # quantization always firing regardless of the dial.
+        onset, dur = quantize_recorded_note(101, 47, ticks_per_beat=96,
+                                             grid_denominator=16, strength=0.0)
+        self.assertEqual((onset, dur), (101, 47))
+
+    def test_zero_grid_denominator_disables_quantization(self):
+        onset, dur = quantize_recorded_note(101, 47, ticks_per_beat=96,
+                                             grid_denominator=0, strength=1.0)
+        self.assertEqual((onset, dur), (101, 47))
+
+    def test_full_strength_hard_snaps_onset_and_duration_to_the_grid(self):
+        # Onset 101 -> nearest 24-tick grid point is 96; duration 47 -> nearest
+        # grid-length is 48 (two 16th-note steps).
+        onset, dur = quantize_recorded_note(101, 47, ticks_per_beat=96,
+                                             grid_denominator=16, strength=1.0)
+        self.assertEqual((onset, dur), (96, 48))
+
+    def test_partial_strength_pulls_partway_toward_the_grid(self):
+        onset, dur = quantize_recorded_note(101, 47, ticks_per_beat=96,
+                                             grid_denominator=16, strength=0.5)
+        # Onset target is 96 (5 ticks away) -> halfway is ~98.5, rounds to 98/99.
+        self.assertNotEqual(onset, 101)
+        self.assertNotEqual(onset, 96)
+        self.assertTrue(96 < onset < 101 or onset == 101)
+
+    def test_duration_never_collapses_to_zero_or_negative(self):
+        onset, dur = quantize_recorded_note(0, 1, ticks_per_beat=96,
+                                             grid_denominator=16, strength=1.0)
+        self.assertGreater(dur, 0)
+
+    def test_already_on_grid_is_unchanged_at_full_strength(self):
+        onset, dur = quantize_recorded_note(96, 24, ticks_per_beat=96,
+                                             grid_denominator=16, strength=1.0)
+        self.assertEqual((onset, dur), (96, 24))
 
 
 if __name__ == '__main__':

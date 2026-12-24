@@ -1,8 +1,10 @@
 '''Piano-roll ("bars") visualization slot. Ported from the old
-ui/slots/bars_sheet.py, minus the live-recording note overlay (recording is
-Milestone 5) and using the shared VerticalScrollbar widget and
+ui/slots/bars_sheet.py, using the shared VerticalScrollbar widget and
 render.widgets.mini_keyboard note geometry instead of locally-duplicated
-copies of both (Plan Part 3.4).
+copies of both (Plan Part 3.4). The live-recording note overlay (Milestone
+5 -- notes appear on the roll as they're played, not only after stopping)
+draws from `App._live_notes`/`_live_note_events`, populated by
+`App._on_record_note_on/off`.
 '''
 from __future__ import annotations
 
@@ -114,6 +116,43 @@ class BarsSlot(SlotBase):
                   max(1, min(roll_x + roll_w, x2) - max(roll_x, x1)),
                   max(1, round(nh)))
             pygame.draw.rect(screen, color, nr)
+            if nr[2] > 2 and nr[3] > 2:
+                pygame.draw.rect(screen, pal['note_outline'], nr, 1)
+
+        # Live-recording overlay: notes already released this pass, and
+        # notes still held (growing rightward to the playhead) -- both in
+        # `note_active` color, same as a currently-sounding playback note,
+        # since from the roll's perspective "being recorded right now" and
+        # "actively sounding right now" are the same visual idea. Timestamps
+        # are already absolute `elapsed` seconds (see App._on_record_note_
+        # on/off), so this is the exact same (t - app.elapsed) * pps math
+        # as the note_events loop above -- no separate coordinate mapping.
+        for (s, e, note, _vel) in getattr(app, '_live_note_events', ()):
+            if note not in note_top:
+                continue
+            x1 = playhead + int((s - app.elapsed) * pps)
+            x2 = playhead + int((e - app.elapsed) * pps)
+            if x2 < roll_x or x1 > roll_x + roll_w:
+                continue
+            nt, nh = note_top[note], note_h[note]
+            nr = (max(roll_x, x1), int(nt),
+                  max(1, min(roll_x + roll_w, x2) - max(roll_x, x1)),
+                  max(1, round(nh)))
+            pygame.draw.rect(screen, pal['note_active'], nr)
+            if nr[2] > 2 and nr[3] > 2:
+                pygame.draw.rect(screen, pal['note_outline'], nr, 1)
+
+        for (note, _channel), (start_s, _vel) in getattr(app, '_live_notes', {}).items():
+            if note not in note_top:
+                continue
+            x1 = playhead + int((start_s - app.elapsed) * pps)
+            if playhead < roll_x or x1 > roll_x + roll_w:
+                continue
+            nt, nh = note_top[note], note_h[note]
+            nr = (max(roll_x, x1), int(nt),
+                  max(1, min(roll_x + roll_w, playhead) - max(roll_x, x1)),
+                  max(1, round(nh)))
+            pygame.draw.rect(screen, pal['note_active'], nr)
             if nr[2] > 2 and nr[3] > 2:
                 pygame.draw.rect(screen, pal['note_outline'], nr, 1)
 
