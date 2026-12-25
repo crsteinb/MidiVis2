@@ -4,7 +4,8 @@ Repo: C:\Users\crste\git\MidiVis2
 Plan: documentation/architecture/FullRewritePlan.md
 
 ## Current milestone
-8 — Polish & docs: **not started.** Read "Start here for Milestone 8" directly below.
+8 — Polish & docs: **done and merged to `main`.** It was the last milestone in the plan, so
+nothing is queued after it. See "Milestone 8 progress" and "Open after the rewrite" below.
 
 Milestone 7 (Practice mode) is implemented and merged to `main`. No manual test results
 had been recorded when it was merged: the steps under "Milestone 7 progress" are still
@@ -29,16 +30,13 @@ blocking close-out — the underlying model/API for both is fully done and
 tested, just not editable from the UI yet; pick either up opportunistically
 whenever convenient, they don't block Milestone 6.
 
-## Start here for Milestone 8
+## Open after the rewrite
 
-The scope is in FullRewritePlan.md: rewrite `CLAUDE.md` for the new layout, and a
-packaging pass.
-
-### Before starting
-Ask the user for the results of the manual tests, and fix any bugs they report first.
-As of the end of Milestone 7 **none had been run**, for Milestone 6, the bug-fix pass or
-Milestone 7 (the user said so when Milestone 7 started). Nobody has listened to the
-sequencer backend or used a real MIDI keyboard with it.
+### Not tested by a person
+No manual test results have been reported for Milestones 6, 7 and 8 or the bug-fix pass.
+Nobody is known to have listened to the sequencer backend or used a real MIDI keyboard
+with this app. The steps are in each section below. Ask the user for results, and record
+them here.
 - (no findings recorded yet)
 
 ### Worth deciding
@@ -55,6 +53,71 @@ sequencer backend or used a real MIDI keyboard with it.
   channel shares one with live playing.
 - Audio pauses while the window is dragged or resized, on both backends. The cause is
   in pygame (see Milestone 6's deviations), so there is no easy fix.
+
+## Milestone 8 progress
+
+Scope per Plan Part 4: rewrite `CLAUDE.md` for the new layout, and a packaging pass.
+Both done.
+
+### What was done
+- **`CLAUDE.md` rewritten** for `main.py` + `midivis/`. It covers commands, layout, how the
+  parts fit together and known traps, and leaves detail to the module docstrings.
+- **The app can be packaged**: `python -m PyInstaller --noconfirm tools/midivis.spec` makes
+  `dist/MidiVis/` (about 51MB), which runs without Python. Send the whole folder, not just
+  the exe.
+- **`requirements.txt` named the wrong library**: `pygame` instead of `pygame-ce`, which is
+  what this has been developed with. Installing both breaks the `pygame` module.
+- **The MIDI port helper works when packaged.** It used `sys.executable -c`, which in a
+  packaged app would have started a second MidiVis.
+- **Errors are visible without a console.** The packaged app writes its printed output to
+  `%APPDATA%\MidiVis2\log.txt` (last run only). Cancelling first-run setup now shows a
+  message instead of silently quitting, and so does starting without sound.
+- **Bug fixed (from Milestone 7): turning count-in off was forgotten on restart.**
+  `settings.py` rejected every saved true/false value as invalid.
+
+### Files
+New: `midivis/input/port_helper.py`, `tools/midivis.spec`, `tools/frozen_main.py`,
+`requirements-dev.txt`. Changed: `CLAUDE.md`, `requirements.txt`, `main.py`,
+`midivis/settings.py`, `midivis/audio/setup.py`, `midivis/input/device_enum.py`,
+`tests/test_device_enum.py`, `tests/test_settings.py`, and docstrings only in
+`midivis/app.py` and `midivis/midi/model.py`.
+
+### Deviations and choices
+- The plan doesn't say what the packaging pass includes. This is a Windows folder build;
+  there is no installer, single-file exe, app icon, version number or code signing.
+- FluidSynth and the SoundFont aren't bundled. The packaged app finds or asks for them on
+  first run, as from source.
+- Still no `pyproject.toml`: the app isn't meant to be installed with pip, and
+  `assets/` is outside the `midivis` package.
+- The settings folder stays `MidiVis2`, so existing settings keep working.
+
+### Test results
+- `python -m unittest discover -s tests`: 372 passing (4 new). The 371 that existed before
+  the count-in test also passed in a clean environment made from the two requirements files.
+- `tools/compare_backends.py` in that environment: all 13 files within limits.
+- **The packaged app was run** on this PC with separate settings, on both backends: it
+  opened a song, drew the bars view, found the audio device, and saved settings on exit.
+  The port helper started, and was gone after both a normal exit and a forced kill.
+- With no FluidSynth to be found, its setup dialogs and the new message appeared.
+- **Not verified:** playing sound, the traditional view on screen (its images do load),
+  file dialogs for opening songs, recording and a real MIDI keyboard *in the packaged
+  app*; and running it on a PC without Python. Its port helper was only seen reporting an
+  empty list, as no device was connected. The "No sound" message wasn't triggered.
+
+### Manual test steps for you to run
+1. `python main.py`: everything should work as before.
+2. Turn **Practice** on and **Count-in** off, restart, and turn Practice on again: count-in
+   should still be off.
+3. `python -m pip install -r requirements-dev.txt`, then
+   `python -m PyInstaller --noconfirm tools/midivis.spec`, and start
+   `dist/MidiVis/MidiVis.exe`. It shares its settings with the source version.
+4. In the packaged app: play a song on both backends, switch to the traditional view, open
+   another file, and record onto a copy of a song.
+5. Plug in a MIDI keyboard while it runs: it should be listed in the properties panel
+   within about 6 seconds, and play.
+6. If you can, copy the `dist/MidiVis` folder to a PC without Python. It should ask for
+   FluidSynth and a SoundFont, then start.
+7. Skim `CLAUDE.md` for anything wrong or missing.
 
 ## Milestone 7 progress
 
@@ -340,7 +403,7 @@ tests for app, channel remap, input manager, load and recorder. `load.py`'s
 - If a song uses channel 9, its drum kit wins over the one previewed.
 - If a song uses every channel, live playing still shares one with it.
 - See also Milestone 6's deviations (window dragging, lost output device) and
-  "Start here for Milestone 8" (UI still open from Milestone 5).
+  "Open after the rewrite" (UI still open from Milestone 5).
 
 ## Post-Milestone-5 bugfixes (reported by user, fixed same session as reported)
 

@@ -1,12 +1,7 @@
-'''MidiVis entry point.
+'''MidiVis entry point: startup, the menus, and the main loop.
 
-Milestone 3 (UI shell + widgets + slots) replaces Milestone 2's deliberately
-throwaway 900x220 debug window with the real app shell: menu bar, dashboard
-(file open + track list/mute), and the SlotManager-driven panel stack
-(timeline, bars, keyboard, properties) — Plan Part 4's "feature parity with
-today's app apart from traditional notation." Only the settings/audio-setup/
-engine-construction bootstrapping from Milestone 2's main.py survives; the
-window/rendering code is new.
+`python main.py` runs it from source; tools/frozen_main.py is the entry point of the
+packaged app and calls run() here.
 '''
 from __future__ import annotations
 
@@ -61,6 +56,7 @@ def run() -> None:
     if not audio_setup.ensure_audio_paths(user_settings):
         print('FluidSynth setup incomplete — cannot continue without a '
               'FluidSynth install and a SoundFont file.')
+        audio_setup.show_setup_incomplete()
         return
     cfg.save(user_settings)
     audio_cfg = user_settings['audio']
@@ -75,6 +71,9 @@ def run() -> None:
     fonts = fonts_mod.get_fonts()
 
     app = App(factory.create_engine_or_fallback(audio_cfg))
+    if app.engine is None:
+        app.notify('No sound: FluidSynth could not start. Check the audio paths in '
+                   f'{cfg.SETTINGS_FILE}')
     app.notation_snap_grid = user_settings.get('notation', {}).get(
         'snap_grid', quantize.DEFAULT_SNAP_GRID)
 

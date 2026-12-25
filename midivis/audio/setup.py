@@ -84,6 +84,21 @@ def prompt_for_soundfont() -> str | None:
     return path or None
 
 
+def show_setup_incomplete() -> None:
+    '''Say why the app is about to quit. A packaged app has no console to print to.'''
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showerror(
+        'MidiVis setup',
+        'MidiVis can\'t start without FluidSynth and a SoundFont.\n\n'
+        f'It needs a folder containing {LIB_NAME}, and an .sf2 file. '
+        'Start MidiVis again to choose them.')
+    root.destroy()
+
+
 def ensure_audio_paths(settings: dict) -> bool:
     '''Fill settings['audio']['fluidsynth_bin']/['soundfont'] if missing or no
     longer valid, auto-detecting first and falling back to an interactive

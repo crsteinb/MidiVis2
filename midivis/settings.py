@@ -93,7 +93,7 @@ def _fill_in(data, defaults):
 
 
 def _same_type(value, default):
-    if isinstance(default, int):
+    if isinstance(default, int) and not isinstance(default, bool):   # bools are ints
         return isinstance(value, (int, float)) and not isinstance(value, bool)
     return isinstance(value, type(default))
 

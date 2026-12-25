@@ -152,9 +152,7 @@ class NoteEvent:
 class Timeline:
     '''A loaded MIDI file's musical content: tempo map + note events.
 
-    Populated by midi/load.py (not yet implemented — later milestone); this
-    class is the shared container both the audio and notation/UI layers will
-    read from.
+    Built by midi/load.py; the notation, practice and UI layers read from it.
     '''
     tempo_map: TempoMap
     note_events: list[NoteEvent] = field(default_factory=list)

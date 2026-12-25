@@ -40,6 +40,12 @@ class SettingsLoadTest(unittest.TestCase):
         self.assertEqual(data['recording']['channel'], 0)
         self.assertEqual(data['recording']['program'], 7)
 
+    def test_booleans_are_kept_and_not_mixed_up_with_numbers(self):
+        self._write(json.dumps({'practice': {'count_in': False, 'tempo_percent': True}}))
+        practice = settings.load()['practice']
+        self.assertIs(practice['count_in'], False)
+        self.assertEqual(practice['tempo_percent'], 100)
+
     def test_defaults_are_never_shared(self):
         settings.load()['audio']['backend'] = 'changed'
         self.assertEqual(settings.load()['audio']['backend'], 'fluid_player')

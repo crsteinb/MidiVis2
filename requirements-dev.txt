@@ -1,0 +1,3 @@
+# Only for development, on top of requirements.txt.
+numpy         # tools/compare_backends.py
+pyinstaller   # tools/midivis.spec
