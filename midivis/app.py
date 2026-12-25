@@ -1,15 +1,9 @@
-'''App: application state (Plan Part 3's app.py).
+'''App: application state (Plan Part 3's app.py): the open song, playback, track
+muting, recording, live notes and practice mode. It has no drawing code; the slots
+and dashboard read its attributes every frame.
 
-Milestone 2 kept this deliberately minimal ("load a file, play/pause/seek").
-Milestone 3 grows it to match: track list + per-track mute, active-note
-tracking for the bars view, and the metadata (bpm/time_sig/key_sig/
-instruments) the properties panel needs — i.e. "feature parity with today's
-app apart from traditional notation" per Plan Part 4, minus recording/MIDI
-input (Milestone 5) and the notation engine (Milestone 4).
-
-Playback mechanics (play/pause/seek/elapsed) still forward straight to the
-injected AudioEngine, which owns the clock (Milestone 2's design). The one
-addition there is `seek_preview()`: a visual-only position used while the
+Playback mechanics (play/pause/seek/elapsed) forward to the AudioEngine, which owns
+the clock. The one addition there is `seek_preview()`: a visual-only position used while the
 timeline is being dragged. The old App could just overwrite its own
 wall-clock `elapsed` field for this; here `elapsed` is a property that reads
 the engine, so there's no local field to freely overwrite. Instead

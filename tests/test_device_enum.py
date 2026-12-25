@@ -1,9 +1,15 @@
 '''PersistentPortEnumerator tests -- exercises _read_loop directly against a
-fake process object (a `.stdout` iterable of JSON lines), so nothing here
-actually spawns a subprocess or touches rtmidi/real hardware.
+fake process object (a `.stdout` iterable of JSON lines), and the helper with a
+fake rtmidi, so nothing here spawns a subprocess or touches real hardware.
 '''
+import json
+import os
+import sys
+import types
 import unittest
+from unittest import mock
 
+from midivis.input import device_enum, port_helper
 from midivis.input.device_enum import PersistentPortEnumerator
 
 
@@ -46,6 +52,29 @@ class PersistentPortEnumeratorTest(unittest.TestCase):
     def test_stop_before_start_does_not_raise(self):
         enum_ = PersistentPortEnumerator()
         enum_.stop()   # no process was ever spawned
+
+
+class PortHelperTest(unittest.TestCase):
+    def test_runs_as_a_script_from_source(self):
+        command = device_enum._helper_command(5.0)
+        self.assertEqual(command, [sys.executable, port_helper.__file__, '5.0'])
+        self.assertTrue(os.path.isfile(command[1]))
+
+    def test_packaged_app_starts_itself_with_the_flag(self):
+        with mock.patch.object(sys, 'frozen', True, create=True):
+            self.assertEqual(device_enum._helper_command(5.0),
+                             [sys.executable, port_helper.FLAG, '5.0'])
+
+    def test_reports_ports_until_the_app_is_gone(self):
+        rtmidi = types.SimpleNamespace(
+            MidiIn=lambda: types.SimpleNamespace(get_ports=lambda: ['Keys', 'Pads']))
+        with mock.patch.dict(sys.modules, rtmidi=rtmidi), \
+                mock.patch.object(port_helper.time, 'sleep') as sleep, \
+                mock.patch.object(port_helper.os, 'write',
+                                  side_effect=[None, BrokenPipeError]) as write:
+            port_helper.run(['2.5'])   # returns, instead of raising
+        sleep.assert_called_once_with(2.5)
+        self.assertEqual(json.loads(write.call_args_list[0].args[1]), ['Keys', 'Pads'])
 
 
 if __name__ == '__main__':

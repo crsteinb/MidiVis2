@@ -1,4 +1,6 @@
-pygame
+# pygame-ce, not pygame: both install the same `pygame` module, so having both breaks
+# it. If pygame is installed, uninstall it first.
+pygame-ce
 mido
 python-rtmidi
 sounddevice
