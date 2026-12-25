@@ -35,7 +35,9 @@ class TempoMap:
     changes: list[TempoChange] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self.changes = sorted(self.changes, key=lambda c: c.tick)
+        # A tempo of 0 is meaningless and would stop time; ignore it.
+        self.changes = sorted((c for c in self.changes if c.tempo_us > 0),
+                              key=lambda c: c.tick)
         self._change_ticks = [c.tick for c in self.changes]
 
         cum_seconds = []
@@ -86,6 +88,46 @@ class TempoMap:
         chg = self.changes[idx]
         rem_sec = seconds - self._cum_seconds[idx]
         return int(chg.tick + mido.second2tick(rem_sec, self.ticks_per_beat, chg.tempo_us))
+
+
+@dataclass
+class MeterMap:
+    '''Where the barlines are, for a file whose time signature may change.
+
+    A change that doesn't fall on a barline starts a new measure there.
+    '''
+    ticks_per_beat: int
+    changes: list[tuple[int, int, int]] = field(default_factory=list)   # (tick, num, den)
+
+    def __post_init__(self) -> None:
+        # Last one wins at a given tick; 4/4 applies until the first.
+        by_tick = {0: (4, 4)}
+        by_tick.update({t: (n, d) for t, n, d in sorted(self.changes, key=lambda c: c[0])
+                        if n > 0 and d > 0})
+        self.changes = [(t, n, d) for t, (n, d) in sorted(by_tick.items())]
+        self._ticks = [t for t, _, _ in self.changes]
+
+    @classmethod
+    def from_midi(cls, mid: mido.MidiFile) -> 'MeterMap':
+        changes = []
+        for track in mid.tracks:
+            tick = 0
+            for msg in track:
+                tick += msg.time
+                if msg.type == 'time_signature':
+                    changes.append((tick, msg.numerator, msg.denominator))
+        return cls(mid.ticks_per_beat, changes)
+
+    def measure_at(self, tick: int) -> tuple[int, int]:
+        '''(start, end) ticks of the measure containing `tick`.'''
+        i = max(0, bisect.bisect_right(self._ticks, tick) - 1)
+        base, num, den = self.changes[i]
+        length = max(1, round(self.ticks_per_beat * 4 * num / den))
+        start = base + (tick - base) // length * length
+        end = start + length
+        if i + 1 < len(self._ticks):
+            end = min(end, self._ticks[i + 1])
+        return start, end
 
 
 @dataclass

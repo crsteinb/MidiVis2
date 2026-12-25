@@ -4,9 +4,13 @@ Repo: C:\Users\crste\git\MidiVis2
 Plan: documentation/architecture/FullRewritePlan.md
 
 ## Current milestone
-6 — Sequencer backend: **implemented, awaiting your testing and commit.** See
-"Milestone 6 progress" directly below. Once committed, the next milestone is
-7 (Practice mode); see "Notes for the next session (Milestone 7)" in that section.
+7 — Practice mode: **not started.** See "Notes for the next session (Milestone 7)"
+under "Milestone 6 progress" below.
+
+Milestone 6 (Sequencer backend) and a separate bug-fix pass over older code
+("Pre-Milestone-7 bug-fix pass" below) are implemented and merged to `main`. When
+merged, neither had been checked by ear or with a real MIDI keyboard: the manual test
+steps in both sections are still worth running.
 
 Milestone 5 (recording + MIDI input) is **done and closed out**: the core
 pipeline (recorder, quantization, channel-remap edge cases, full per-device-
@@ -135,10 +139,88 @@ checkmarks drew as an empty box.
 - Tempo scaling: `build_events()` turns ticks into frames, so scaling belongs there,
   along with `get_clock_seconds()`/`seek()`, which are in unscaled song seconds.
   Looping: `render()` is where the position advances. Neither exists for the player.
-- `Recorder` timestamps with its own `perf_counter()`, not the engine clock, so
-  scaled tempo would break recording unless that changes.
+- `Recorder` is now timed by the engine clock (see the bug-fix pass below), so it
+  follows whatever `get_clock_seconds()` returns, including under scaled tempo.
 - Still open from Milestone 5: the per-channel role picker, drum pad remap UI, and
   the traditional view's live-recording overlay. They don't block anything.
+
+## Pre-Milestone-7 bug-fix pass
+
+A review of the whole application found bugs from earlier milestones. They were
+fixed as a separate change on top of Milestone 6. No Milestone 7 work is included.
+
+### Behaviour changes you will notice
+- **While recording, pause, reset and seeking are locked.** Play or Space finishes and
+  saves the take. Before, moving the playhead mid-take put notes in the wrong place.
+- **A take is no longer lost.** Opening another file or quitting saves it first. If the
+  song can't be written, the take goes to "`<song> - recovered take N.mid`" beside the
+  song, or in the settings folder if that isn't writable either.
+- **Live playing has its own channel** when the song leaves one free, so it no longer
+  takes over a song track's instrument, or loses its own.
+- Errors (unreadable file, failed save) show as a message in the window (`toast.py`).
+- An unreadable `settings.json` is kept as `settings.json.badN` rather than overwritten.
+  Individual invalid values fall back to their defaults.
+
+### What was fixed
+- **Channel remap** (`midi/channel_remap.py`, rewritten): works per track *and*
+  original channel, so a track using several channels keeps its instruments. Type 0
+  files are left alone. Controllers follow notes to their new channel.
+- **Barlines** (`MeterMap` in `midi/model.py`): time-signature changes are honoured in
+  both views and the engraver. Zero tempo or numerator is ignored instead of crashing.
+- **Loading** (`app.py`, `midi/load.py`): a file that fails to load leaves the current
+  one open. Non-Latin track names survive.
+- **Key detection** (`midi/analyze.py`): ignores drums.
+- **Recorder** (`midi/recorder.py`): timed by the engine clock; type 0 files become type
+  1 when a track is added; the save replaces the song in one step; notes and pedal held
+  at the end of a take are closed.
+- **Input** (`input/`): velocity is passed through; no stuck notes when a key is
+  released over a text field, or a device is muted or unplugged; controllers are recorded
+  on the record channel and respect the ignore role; a port that won't open is retried
+  every 5s; settings of unplugged devices are kept.
+- **UI** (`main.py`, `render/dashboard.py`, `render/slots/`): clicks in the record panel
+  no longer seek the timeline behind it; the Tracks button closes its own list; bars view
+  scroll range; notes that overlap on one key stay highlighted.
+
+### Files
+New: `render/toast.py`, `tests/test_settings.py`, `tests/test_dashboard.py`. Changed:
+those named above, plus `settings.py`, `midi/quantize.py`, `notation/engraver.py`, and
+tests for app, channel remap, input manager, load and recorder. `load.py`'s
+`build_measure_times()` and `channel_remap.py`'s `remap()` changed signature.
+
+### Deviations from the plan
+- Transport is locked while recording; the plan doesn't say what should happen.
+- The remap leaves type 0 files alone, so their single track is muted as a whole.
+
+### Test results
+- `python -m unittest discover -s tests`: 310 passing.
+- `tools/compare_backends.py` rerun after the remap rewrite: all 13 files within limits.
+- Recording driven through the real `main.run()` on both backends, headless with
+  simulated input: saved notes matched the times shown, quitting mid-take saved it, and
+  no temporary files were left behind.
+- Silent run on the real audio device: no dropouts, clock never ran backwards.
+- **Not verified:** nobody has listened to it, and no real MIDI keyboard was used, so
+  velocity, unplugging and the port retry are only tested with fakes.
+
+### Manual test steps for you to run
+1. Copy a song first, then record over the copy, starting mid-song. While recording,
+   click the timeline and the reset button: nothing should move. Press Space: the take
+   should be saved where you saw it.
+2. Record again and close the window mid-take. Reopen the song: the take is there. Repeat,
+   opening another file instead of closing.
+3. Click around inside the record panel: the playhead shouldn't move.
+4. Pick a live instrument, then play along with a song, pausing and seeking: your
+   instrument and the song's should both stay as they were.
+5. With a MIDI keyboard: play soft and hard, hold a note and unplug it (the note should
+   stop), plug it back in.
+6. Open a song whose time signature changes and check the barlines in both views.
+7. Try to open a non-MIDI file renamed to `.mid`: a message appears, the current song stays.
+
+### Known and left as is
+- No way in the app to discard a bad take or delete a track.
+- If a song uses channel 9, its drum kit wins over the one previewed.
+- If a song uses every channel, live playing still shares one with it.
+- See also Milestone 6's deviations (window dragging, lost output device) and its notes
+  for the next session (UI still open from Milestone 5).
 
 ## Post-Milestone-5 bugfixes (reported by user, fixed same session as reported)
 

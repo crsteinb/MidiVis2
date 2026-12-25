@@ -3,11 +3,15 @@ fix over the old MidiVis's single-tempo-frozen-at-arm() recorder) and the
 end-to-end arm/start/record/stop_and_save file workflow.
 '''
 import os
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 import mido
 
+from midivis.midi import recorder as recorder_mod
+from midivis.midi.load import get_track_names, load_timeline
 from midivis.midi.model import TempoChange, TempoMap
 from midivis.midi.recorder import RecordState, Recorder
 
@@ -165,7 +169,8 @@ class RecorderTempoMapAwareTickConversionTest(unittest.TestCase):
         r = self._recorder_with_tempo_map(tempo_map)
         buffer = [(0.0, 64, 127, 0, 'cc')]
         events = r._build_events(buffer, quantize_grid=16, quantize_strength=1.0)
-        self.assertEqual(len(events), 1)
+        self.assertEqual(len(events), 2)   # plus the release added at the end
+        self.assertEqual(events[1][1].value, 0)
         tick, msg = events[0]
         self.assertEqual(tick, 0)
         self.assertEqual(msg.type, 'control_change')
@@ -230,6 +235,79 @@ class RecorderEndToEndSaveTest(unittest.TestCase):
     def test_stop_and_save_fails_gracefully_returns_false_when_not_recording(self):
         r = Recorder()
         self.assertFalse(r.stop_and_save())
+
+    def _take(self, r, name='Take', path=None):
+        self.assertTrue(r.arm(path or self.path, name, {0: 40}, self.tempo_map), r.last_error)
+        now = [1.0]
+        r.start(clock=lambda: now[0])
+        r.record_note_on(60, 100, 0)
+        now[0] = 2.0
+        return r
+
+    def _notes(self, path):
+        mid = mido.MidiFile(path, clip=True)
+        return [(n.start_tick, n.end_tick, n.note)
+                for n in load_timeline(mid, TempoMap.from_midi(mid)).note_events]
+
+    def test_events_are_timed_by_the_given_clock_and_held_notes_end_at_stop(self):
+        self.assertTrue(self._take(Recorder()).stop_and_save())
+        self.assertEqual(self._notes(self.path), [(960, 1920, 60)])
+
+    def test_recording_into_a_type_0_file(self):
+        mid = mido.MidiFile(type=0, ticks_per_beat=480)
+        mid.tracks.append(mido.MidiTrack([
+            mido.MetaMessage('set_tempo', tempo=500_000),
+            mido.Message('note_on', channel=1, note=50, time=100),
+            mido.Message('note_on', channel=9, note=38, time=100),
+            mido.Message('note_off', channel=1, note=50, time=100),
+            mido.Message('note_off', channel=9, note=38, time=100),
+            mido.MetaMessage('end_of_track', time=1000)]))
+        mid.save(self.path)
+        length = mido.MidiFile(self.path).length
+        self.assertTrue(self._take(Recorder()).stop_and_save())
+        self.assertCountEqual(self._notes(self.path),
+                              [(100, 300, 50), (200, 400, 38), (960, 1920, 60)])
+        self.assertGreaterEqual(mido.MidiFile(self.path).length, length)
+
+    def test_recording_into_a_file_with_out_of_range_data_bytes(self):
+        data = open(self.path, 'rb').read()
+        track = bytes([0, 0x90, 60, 0xC8, 10, 0x80, 60, 0, 0, 0xFF, 0x2F, 0])
+        with open(self.path, 'wb') as f:
+            f.write(data[:10] + b'\0\x02' + data[12:] + b'MTrk' + len(track).to_bytes(4) + track)
+        self.assertTrue(self._take(Recorder()).stop_and_save())
+
+    def test_track_name_outside_latin_1(self):
+        self.assertTrue(self._take(Recorder(), name='Klavier \u65e5\u672c').stop_and_save())
+        self.assertIn('Klavier \u65e5\u672c', get_track_names(mido.MidiFile(self.path)).values())
+
+    def test_read_only_file_is_refused_up_front(self):
+        os.chmod(self.path, stat.S_IREAD)
+        try:
+            r = Recorder()
+            self.assertFalse(r.arm(self.path, 'x', {0: 0}, self.tempo_map))
+            self.assertTrue(r.last_error)
+            self.assertEqual(os.listdir(self._tmpdir.name), ['song.mid'])
+        finally:
+            os.chmod(self.path, stat.S_IWRITE)
+
+    def test_failed_save_leaves_the_song_intact_and_rescues_the_take(self):
+        original = open(self.path, 'rb').read()
+        for target in ('os.replace', 'mido.MidiFile'):
+            with self.subTest(target):
+                r = self._take(Recorder())
+                real = recorder_mod.mido.MidiFile
+                fake = (mock.Mock(side_effect=OSError('disk error')) if target == 'os.replace'
+                        else lambda *a, **k: real(**k) if not a else (_ for _ in ()).throw(
+                            OSError('unreadable')))
+                with mock.patch.object(*((recorder_mod.os, 'replace') if target == 'os.replace'
+                                         else (recorder_mod.mido, 'MidiFile')), fake):
+                    self.assertFalse(r.stop_and_save())
+                self.assertEqual(open(self.path, 'rb').read(), original)
+        rescued = sorted(f for f in os.listdir(self._tmpdir.name) if f != 'song.mid')
+        self.assertEqual(rescued, ['song - recovered take 1.mid', 'song - recovered take 2.mid'])
+        for name in rescued:
+            self.assertEqual(self._notes(os.path.join(self._tmpdir.name, name)), [(960, 1920, 60)])
+        self.assertIn('recovered take 2', r.last_error)
 
 
 if __name__ == '__main__':

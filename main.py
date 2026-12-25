@@ -24,6 +24,7 @@ from midivis.input.manager import InputManager
 from midivis.midi import quantize
 from midivis.midi.recorder import RecordState
 from midivis.render import fonts as fonts_mod
+from midivis.render import toast
 from midivis.render.dashboard import Dashboard
 from midivis.render.slots import (
     DrumPadSlot, KeyboardSlot, PropertiesSlot, SheetSlot, SlotManager, TimelineSlot)
@@ -150,7 +151,7 @@ def run() -> None:
         try:
             app.set_engine(factory.create_engine({**audio_cfg, **changes}))
         except Exception as e:
-            print(f'Audio switch failed, keeping the current engine: {e}')
+            app.notify(f'Audio switch failed, keeping the current engine: {e}')
             return
         audio_cfg.update(changes)
         cfg.save(user_settings)
@@ -223,6 +224,11 @@ def run() -> None:
                 win_h = max(MIN_WIN_H, event.h)
                 content = _content_rect(win_w, win_h)
 
+            # Key releases always reach the piano, whatever has focus by now, or
+            # the note would hang.
+            if event.type == pygame.KEYUP and app.input_manager:
+                app.input_manager.handle_event(event)
+
             action = menu.handle_event(event, fonts['normal'])
             if action in ('new_file', 'open'):
                 menu.close()
@@ -267,6 +273,10 @@ def run() -> None:
             if action == 'consumed':
                 continue
 
+            # Floats over the slots, so it gets first refusal.
+            if dashboard.handle_arm_panel_event(event, app, user_settings):
+                continue
+
             slot_manager.handle_event(
                 event, content, app,
                 pre_reorder_cb=lambda e: dashboard.handle_dropdown_event(e, app),
@@ -282,10 +292,7 @@ def run() -> None:
                 if event.key == pygame.K_ESCAPE:
                     running = False
                 elif event.key == pygame.K_SPACE and app.loaded:
-                    if app.recorder.state == RecordState.RECORDING:
-                        dashboard.stop_recording(app, user_settings)
-                    else:
-                        app.pause() if app.playing else app.play()
+                    dashboard.toggle_play(app, user_settings)
                 elif event.key == pygame.K_o and pygame.key.get_mods() & pygame.KMOD_CTRL:
                     path = _open_file_dialog()
                     if path:
@@ -299,7 +306,8 @@ def run() -> None:
 
             dashboard.handle_panel_event(event, app, user_settings, menu)
 
-            if app.input_manager and not dashboard.text_input_active:
+            if (app.input_manager and event.type != pygame.KEYUP
+                    and not dashboard.text_input_active):
                 app.input_manager.handle_event(event)
 
         seek_delta = slot_manager.take_seek_delta()
@@ -313,9 +321,11 @@ def run() -> None:
         slot_manager.draw_drag_indicator(screen, content)
         dashboard.draw(screen, fonts, app, win_h, user_settings)
         menu.draw(screen, fonts['normal'], pal, win_w)
+        toast.draw(screen, fonts['normal'], pal, app)
         pygame.display.flip()
         clock.tick(60)
 
+    dashboard.stop_recording(app, user_settings)   # quitting mid-take saves it
     app.shutdown()
     pygame.quit()
 

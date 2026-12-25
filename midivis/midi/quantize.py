@@ -24,6 +24,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from midivis.midi.model import MeterMap
+
 # (name, duration in quarter-note beats), longest to shortest.
 _BASE_TYPES = [
     ('whole', 4.0),
@@ -207,8 +209,14 @@ def measure_ticks(ticks_per_beat: int, time_sig: tuple[int, int]) -> int:
     return max(1, int(round(ticks_per_beat * 4 * num / den)))
 
 
+def as_meter(ticks_per_beat: int, time_sig: tuple[int, int] | MeterMap) -> MeterMap:
+    if isinstance(time_sig, MeterMap):
+        return time_sig
+    return MeterMap(ticks_per_beat, [(0, *time_sig)])
+
+
 def split_across_barlines(start_tick: int, end_tick: int, ticks_per_beat: int,
-                           time_sig: tuple[int, int]) -> list[tuple[int, int]]:
+                           time_sig: tuple[int, int] | MeterMap) -> list[tuple[int, int]]:
     '''Split [start_tick, end_tick) at every measure boundary it crosses.
 
     A note entirely within one measure returns a single segment (its own
@@ -217,14 +225,13 @@ def split_across_barlines(start_tick: int, end_tick: int, ticks_per_beat: int,
     consecutive segments together with a tie arc instead of drawing one
     notehead whose duration overruns the barline.
     '''
-    m = measure_ticks(ticks_per_beat, time_sig)
+    meter = as_meter(ticks_per_beat, time_sig)
     if end_tick <= start_tick:
         return [(start_tick, end_tick)]
     segments = []
     t = start_tick
     while t < end_tick:
-        boundary = ((t // m) + 1) * m
-        seg_end = min(end_tick, boundary)
+        seg_end = min(end_tick, meter.measure_at(t)[1])
         segments.append((t, seg_end))
         t = seg_end
     return segments

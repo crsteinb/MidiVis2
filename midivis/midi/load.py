@@ -15,7 +15,7 @@ from collections import deque
 
 import mido
 
-from midivis.midi.model import NoteEvent, Timeline, TempoMap
+from midivis.midi.model import MeterMap, NoteEvent, Timeline, TempoMap
 
 
 def _tick_events(mid: mido.MidiFile) -> list[tuple[int, int, mido.Message]]:
@@ -105,13 +105,35 @@ def load_timeline(mid: mido.MidiFile, tempo_map: TempoMap) -> Timeline:
     return Timeline(tempo_map=tempo_map, note_events=notes)
 
 
+def encode_text(text: str) -> str:
+    '''MIDI text is bytes; mido maps them 1:1 to Latin-1 and refuses to save
+    anything else. Store such text as UTF-8, which decode_text() recognizes.
+    '''
+    try:
+        text.encode('latin-1')
+        return text
+    except UnicodeEncodeError:
+        return text.encode('utf-8').decode('latin-1')
+
+
+def decode_text(text: str) -> str:
+    '''Undo encode_text() (many other programs also write UTF-8), and drop control
+    characters, which pygame's fonts refuse to render.
+    '''
+    try:
+        text = text.encode('latin-1').decode('utf-8')
+    except UnicodeError:
+        pass
+    return ''.join(c for c in text if c.isprintable()).strip()
+
+
 def get_track_names(mid: mido.MidiFile) -> dict[int, str]:
     '''{track_id: display_name} for tracks that carry note_on events.'''
     if mid.type == 1:
         names = {}
         for i, track in enumerate(mid.tracks):
             if any(msg.type == 'note_on' and msg.velocity > 0 for msg in track):
-                name = (track.name or '').strip() or f'Track {i}'
+                name = decode_text(track.name or '') or f'Track {i}'
                 names[i] = name
         return names
     channels = set()
@@ -147,8 +169,14 @@ def get_instruments(mid: mido.MidiFile) -> dict[int, list[int]]:
     return ch_progs
 
 
-def build_measure_times(bpm: float, sig_num: int, total: float) -> list[tuple[int, float]]:
-    '''[(measure_index, start_seconds), ...] covering total plus a small buffer.'''
-    dur = (60.0 / bpm) * sig_num
-    count = int(total / dur) + 2
-    return [(i, i * dur) for i in range(count)]
+def build_measure_times(tempo_map: TempoMap, meter: MeterMap,
+                        total: float) -> list[tuple[int, float]]:
+    '''[(measure_index, start_seconds), ...] covering total plus one measure.'''
+    times = []
+    tick = 0
+    while True:
+        seconds = tempo_map.ticks_to_seconds(tick)
+        times.append((len(times), seconds))
+        if seconds > total:
+            return times
+        tick = meter.measure_at(tick)[1]

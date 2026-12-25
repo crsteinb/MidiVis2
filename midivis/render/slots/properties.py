@@ -33,8 +33,7 @@ class PropertiesSlot(SlotBase):
         if app.loaded:
             n_left = 6   # File, Size, Tracks, Key, Time, Tempo — see row() calls below
             if instruments:
-                unique_count = len({p for progs in instruments.values() for p in progs})
-                n_left += 1 + unique_count
+                n_left += 1 + len(_instrument_names(app))
             if getattr(app, 'channel_remap_warnings', None):
                 n_left += len(app.channel_remap_warnings)
         n_right = 0
@@ -144,19 +143,10 @@ class PropertiesSlot(SlotBase):
             row('Tempo', f'{int(app.bpm)} BPM')
 
             instruments = getattr(app, 'instruments', {})
-            track_channels = getattr(app, 'track_channels', {})
             if instruments and y + ROW_H <= ry + rh:
-                seen, unique = set(), []
-                for tid, progs in instruments.items():
-                    is_drum = 9 in track_channels.get(tid, set())
-                    for p in progs:
-                        name = drum_kit_name(p) if is_drum else gm_name(p)
-                        if name not in seen:
-                            seen.add(name)
-                            unique.append(name)
                 screen.blit(small.render('Instruments', True, pal['props_dim']), (ix + PAD, y))
                 y += ROW_H
-                for name in unique:
+                for name in _instrument_names(app):
                     if y + ROW_H > ry + rh:
                         break
                     screen.blit(small.render(name, True, pal['props_text']), (ix + PAD + 8, y))
@@ -199,6 +189,14 @@ class PropertiesSlot(SlotBase):
                 screen.blit(name_srf, (rx2 + icon_srf.get_width(), text_y2))
                 screen.blit(s_surf, (ix + iw - PAD - s_surf.get_width(), text_y2))
                 y2 += ROW_H
+
+
+def _instrument_names(app) -> list[str]:
+    '''Unique, in order of first use.'''
+    track_channels = getattr(app, 'track_channels', {})
+    return list(dict.fromkeys(
+        drum_kit_name(p) if 9 in track_channels.get(tid, set()) else gm_name(p)
+        for tid, progs in app.instruments.items() for p in progs))
 
 
 def _btn_rect(rect):

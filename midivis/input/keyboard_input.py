@@ -43,7 +43,7 @@ class ComputerKeyboardInput(InputSource):
         '''Handle a pygame KEYDOWN/KEYUP event. Returns True if consumed.'''
         if event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_LSHIFT, pygame.K_RSHIFT):
-                self.cc64_state[self.record_channel] = True
+                self.cc64_state[0] = True   # one pedal, whatever channel is recorded
                 if self.record_cc_callback:
                     self.record_cc_callback(64, 127, self.record_channel)
                 return False
@@ -54,14 +54,14 @@ class ComputerKeyboardInput(InputSource):
                 self._held[event.key] = note
                 self.active_notes.add(note)
                 if self.note_on_callback:
-                    self.note_on_callback(ROLE_PIANO, note)
+                    self.note_on_callback(ROLE_PIANO, note, 100)
                 if self.record_note_on_callback:
                     self.record_note_on_callback(note, 100, self.record_channel)
                 return True
 
         elif event.type == pygame.KEYUP:
             if event.key in (pygame.K_LSHIFT, pygame.K_RSHIFT):
-                self.cc64_state[self.record_channel] = False
+                self.cc64_state[0] = False
                 if self.record_cc_callback:
                     self.record_cc_callback(64, 0, self.record_channel)
                 # Sustain pedal released -- release every note no longer
@@ -76,18 +76,21 @@ class ComputerKeyboardInput(InputSource):
 
             note = self._held.pop(event.key, None)
             if note is not None:
+                # Recorded at key-up even with the pedal down: the take also has the
+                # pedal's CC64, which is what sustains the note on playback.
+                self._record_note_off(note)
                 pedal = bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
                 if not pedal:
                     self.active_notes.discard(note)
                     if self.note_off_callback:
                         self.note_off_callback(ROLE_PIANO, note)
-                    if self.record_note_off_callback:
-                        self.record_note_off_callback(note, 0, self.record_channel)
                 return True
 
         return False
 
     def release_all(self) -> None:
+        for note in self._held.values():
+            self._record_note_off(note)
         for note in list(self.active_notes):
             if self.note_off_callback:
                 self.note_off_callback(ROLE_PIANO, note)

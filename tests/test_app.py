@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import mido
+
 from midivis.app import App
 from midivis.audio.engine import PlayerStatus
 from midivis.midi.recorder import RecordState
@@ -24,6 +26,8 @@ class _StubEngine:
         self.status = PlayerStatus.READY
         self.clock = 0.0
         self.seeks = []
+        self.programs: dict[int, int] = {}
+        self.ccs: list[tuple[int, int, int]] = []
         self.muted: dict[int, bool] = {}
         self.notes_on: list[tuple[int, int]] = []
         self.notes_off: list[tuple[int, int]] = []
@@ -64,10 +68,10 @@ class _StubEngine:
         self.notes_off.append((channel, note))
 
     def cc(self, channel, ctrl, value):
-        pass
+        self.ccs.append((channel, ctrl, value))
 
     def program_change(self, channel, program):
-        pass
+        self.programs[channel] = program
 
     def all_notes_off(self, channel):
         pass
@@ -297,7 +301,7 @@ class AppRecordingTest(unittest.TestCase):
     def test_input_note_on_off_bypass_player_and_track_input_notes(self):
         self.app.input_note_on(60)
         self.assertIn(60, self.app.input_notes)
-        self.assertIn((0, 60), self.engine.notes_on)
+        self.assertIn((self.app._kb_channel, 60), self.engine.notes_on)
         self.app.input_note_off(60)
         self.assertNotIn(60, self.app.input_notes)
 
@@ -354,6 +358,135 @@ class AppRecordingTest(unittest.TestCase):
         self.app.load(self.path)
         self.assertEqual(self.app._live_notes, {})
         self.assertEqual(self.app._live_note_events, [])
+
+
+    def test_transport_is_locked_while_recording(self):
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.app.start_recording()
+        self.engine.clock = 5.0
+        self.app.pause()
+        self.app.seek(20.0)
+        self.app.seek_preview(20.0)
+        self.assertTrue(self.app.playing)
+        self.assertEqual(self.app.elapsed, 5.0)
+
+    def test_take_is_saved_where_it_was_shown(self):
+        # Armed with the playhead at the end, so play() rewinds to 0.
+        self.engine.clock = self.app.total_dur
+        self.app.arm_recording('My Take', channel=5, program=0)
+        self.app.start_recording()
+        self.engine.clock = 3.0
+        self.app._on_record_note_on(61, 100, 5)
+        self.engine.clock = 4.0
+        self.app._on_record_note_off(61, 0, 5)
+        shown = self.app._live_note_events[0][:2]
+        self.assertTrue(self.app.stop_recording())
+        tid = next(t for t, n in self.app.tracks.items() if n == 'My Take')
+        saved = [e[:2] for e in self.app._all_note_events if e[4] == tid]
+        self.assertAlmostEqual(saved[0][0], shown[0], places=2)
+        self.assertAlmostEqual(saved[0][1], shown[1], places=2)
+
+    def test_recording_is_refused_if_playback_does_not_start(self):
+        self.engine.play = lambda: None
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.assertFalse(self.app.start_recording())
+        self.assertEqual(self.app.recorder.state, RecordState.IDLE)
+        self.assertTrue(self.app.notice)
+
+    def test_crash_shutdown_saves_the_take(self):
+        self.app.arm_recording('Take', channel=1, program=0)
+        self.app.start_recording()
+        self.app._on_record_note_on(60, 100, 1)
+        n = len(self.app.tracks)
+        self.app.shutdown()
+        app = App(engine=None)
+        app.load(self.path)
+        self.assertEqual(len(app.tracks), n + 1)
+
+
+class LiveVoiceTest(unittest.TestCase):
+    '''Live notes must not disturb the song's channels, and must always end.'''
+
+    def setUp(self):
+        self.engine = _StubEngine()
+        self.app = App(self.engine)
+        self.app.load(_SAMPLE)
+        self.song = set().union(*self.app.track_channels.values())
+
+    def test_preview_is_audible_whatever_channel_is_armed_and_leaves_the_song_alone(self):
+        for ch in range(4):
+            self.app.preview_instrument(ch, 40, is_drum=False)
+        self.app.input_note_on(60)
+        channel = self.engine.notes_on[-1][0]
+        self.assertEqual(self.engine.programs[channel], 40)
+        self.assertFalse(set(self.engine.programs) & self.song)
+        self.app.restore_preview()
+        self.assertEqual(self.engine.programs[channel], 0)
+
+    def test_drum_mode_plays_percussion(self):
+        self.app.preview_instrument(9, 0, is_drum=True)
+        self.app.input_note_on(38)
+        self.assertEqual(self.engine.notes_on[-1], (9, 38))
+
+    def test_note_held_across_a_voice_change_or_load_is_released(self):
+        for change in (lambda: self.app.preview_instrument(9, 0, True),
+                       lambda: self.app.load(_SAMPLE)):
+            self.app.kb_note_on(60)
+            self.app.input_note_on(62)
+            started = self.engine.notes_on[-2:]
+            change()
+            self.assertEqual(sorted(self.engine.notes_off[-2:]), sorted(started))
+            self.assertEqual(self.app.kb_notes | self.app.input_notes, set())
+
+    def test_pedal_goes_to_the_channel_live_notes_use(self):
+        self.app.live_cc(5, 64, 127)
+        self.app.input_note_on(60)
+        self.assertEqual(self.engine.ccs[-1], (self.engine.notes_on[-1][0], 64, 127))
+
+
+class LoadFailureTest(unittest.TestCase):
+    def test_unusable_files_leave_the_current_one_open(self):
+        app = App(_StubEngine())
+        app.load(_SAMPLE)
+        before = dict(vars(app))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'bad.mid')
+            type2 = mido.MidiFile(type=2)
+            type2.tracks += [mido.MidiTrack(), mido.MidiTrack()]
+            smpte = mido.MidiFile(ticks_per_beat=-6360)
+            for mid in (type2, smpte):
+                mid.save(path)
+                self.assertFalse(app.load(path))
+                self.assertIn('bad.mid', app.notice)
+        for key in ('midi_path', 'timeline', 'tracks', 'total_dur', 'engraving'):
+            self.assertIs(getattr(app, key), before[key])
+
+    def test_zero_tempo_and_zero_numerator_are_ignored(self):
+        mid = mido.MidiFile()
+        mid.tracks.append(mido.MidiTrack([
+            mido.MetaMessage('set_tempo', tempo=0),
+            mido.MetaMessage('time_signature', numerator=0, denominator=4),
+            mido.Message('note_on', note=60), mido.Message('note_off', note=60, time=480)]))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'odd.mid')
+            mid.save(path)
+            app = App(engine=None)
+            self.assertTrue(app.load(path), app.notice)
+            self.assertEqual((app.bpm, app.time_sig), (120.0, (4, 4)))
+
+
+class ActiveNotesRebuildTest(unittest.TestCase):
+    def test_toggling_tracks_does_not_count_events_twice(self):
+        app = App(_StubEngine())
+        app.tracks = {0: 'a', 1: 'b'}
+        app.enabled_tracks = {0, 1}
+        app._flat_events = [(0.5, 0, 60, 0), (1.0, 1, 60, 0)]
+        app.engine.clock = 0.6   # the note-on is due but update() hasn't seen it
+        app.toggle_track(1)
+        app.update()
+        app.engine.clock = 1.2
+        app.update()
+        self.assertEqual(app.active_notes, set())
 
 
 class ActiveNotesOverlapTest(unittest.TestCase):

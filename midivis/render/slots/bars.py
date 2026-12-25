@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pygame
 
+from midivis.midi.analyze import measure_seconds
 from midivis.render.slots.slot_base import SlotBase, draw_handle, HANDLE_W
 from midivis.render.widgets.mini_keyboard import FIRST_NOTE, LAST_NOTE, is_black
 from midivis.render.widgets.scrollbar import VerticalScrollbar
@@ -83,7 +84,7 @@ class BarsSlot(SlotBase):
         roll_x = rx + PIANO_W
         roll_w = rw - PIANO_W
         zoom = getattr(app, 'sheet_zoom', 1.0)
-        measure_dur = (60.0 / app.bpm) * app.time_sig[0]
+        measure_dur = measure_seconds(app.bpm, app.time_sig)
         measures_visible = MEASURES_VISIBLE / zoom
         pps = roll_w / (measure_dur * measures_visible)
         playhead = roll_x + int(roll_w * PLAYHEAD_RATIO)
@@ -142,7 +143,8 @@ class BarsSlot(SlotBase):
             if nr[2] > 2 and nr[3] > 2:
                 pygame.draw.rect(screen, pal['note_outline'], nr, 1)
 
-        for (note, _channel), (start_s, _vel) in getattr(app, '_live_notes', {}).items():
+        # Copied first: MIDI driver threads add and remove entries at any time.
+        for (note, _channel), (start_s, _vel) in list(getattr(app, '_live_notes', {}).items()):
             if note not in note_top:
                 continue
             x1 = playhead + int((start_s - app.elapsed) * pps)

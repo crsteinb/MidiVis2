@@ -38,24 +38,30 @@ class RtMidiInput(InputSource):
         # {channel: role} -- every channel defaults to piano, so a plain
         # keyboard "just works" with no per-channel setup needed.
         self.channel_roles: dict[int, str] = {ch: ROLE_PIANO for ch in range(16)}
-        self._note_roles: dict[int, str] = {}   # currently-open note -> the role it was opened under
+        # Notes currently held: (channel, note) -> the role it was opened under, or
+        # None if it was only recorded (device muted).
+        self._note_roles: dict[tuple[int, int], str | None] = {}
         self._midi_in = None
 
-    def start(self) -> None:
+    def start(self) -> bool:
+        '''False if the port couldn't be opened, e.g. another program has it.'''
+        midi_in = None
         try:
             import rtmidi
             midi_in = rtmidi.MidiIn()
             ports = midi_in.get_ports()
             if self.port_name not in ports:
                 print(f'[RtMidiInput] Port not found: {self.port_name}')
-                return
+                return False
             idx = ports.index(self.port_name)
             midi_in.open_port(idx)
             midi_in.set_callback(self._callback)
             self._midi_in = midi_in
             print(f'[RtMidiInput] Connected: {self.port_name}')
+            return True
         except Exception as e:
             print(f'[RtMidiInput] Failed to open {self.port_name}: {e}')
+            return False
 
     def stop(self) -> None:
         self.release_all()
@@ -68,9 +74,10 @@ class RtMidiInput(InputSource):
             print(f'[RtMidiInput] Disconnected: {self.port_name}')
 
     def release_all(self) -> None:
-        for note, role in list(self._note_roles.items()):
-            if self.note_off_callback:
+        for (_, note), role in list(self._note_roles.items()):
+            if role is not None and self.note_off_callback:
                 self.note_off_callback(role, note)
+            self._record_note_off(note)
         self.active_notes.clear()
         self._note_roles.clear()
 
@@ -83,40 +90,40 @@ class RtMidiInput(InputSource):
         channel = status & 0xF
         role = self.channel_roles.get(channel, ROLE_PIANO)
 
+        if role == ROLE_IGNORE:
+            return
+
         if msg_type == 0xB and len(msg_bytes) >= 3:   # control_change
             control, value = msg_bytes[1], msg_bytes[2]
             if control == 64:
                 self.cc64_state[channel] = (value >= 64)
-                if self.cc_callback and not self.muted:
+                if self.cc_callback and not self.muted and role == ROLE_PIANO:
                     self.cc_callback(channel, 64, value)
             if self.record_cc_callback:
-                self.record_cc_callback(control, value, channel)
-            return
-
-        if role == ROLE_IGNORE:
+                self.record_cc_callback(control, value, self.record_channel)
             return
 
         if msg_type == 0x9 and len(msg_bytes) >= 3:   # note_on
             note, velocity = msg_bytes[1], msg_bytes[2]
             if velocity > 0:
+                self._note_roles[channel, note] = None if self.muted else role
                 if not self.muted:
                     self.active_notes.add(note)
-                    self._note_roles[note] = role
                     if self.note_on_callback:
-                        self.note_on_callback(role, note)
+                        self.note_on_callback(role, note, velocity)
                 if self.record_note_on_callback:
                     self.record_note_on_callback(note, velocity, self.record_channel)
             else:
-                self._note_off(role, note, 0)
+                self._note_off(channel, note, 0)
 
         elif msg_type == 0x8 and len(msg_bytes) >= 3:  # note_off
             note, velocity = msg_bytes[1], msg_bytes[2]
-            self._note_off(role, note, velocity)
+            self._note_off(channel, note, velocity)
 
-    def _note_off(self, role: str, note: int, velocity: int) -> None:
-        opened_role = self._note_roles.pop(note, role)
+    def _note_off(self, channel: int, note: int, velocity: int) -> None:
+        opened_role = self._note_roles.pop((channel, note), None)
         self.active_notes.discard(note)
-        if self.note_off_callback:
+        if opened_role is not None and self.note_off_callback:
             self.note_off_callback(opened_role, note)
         if self.record_note_off_callback:
             self.record_note_off_callback(note, velocity, self.record_channel)
