@@ -30,11 +30,13 @@ from midivis.input.rtmidi_input import RtMidiInput
 # disconnect (ported from the old repo's equivalent debounce).
 _MISSING_POLLS_BEFORE_DISCONNECT = 2
 _DETECT_POLL_INTERVAL_S = 1.0
+# How long to leave a port alone after failing to open it.
+_OPEN_RETRY_S = 5.0
 
 
 class InputManager:
-    def __init__(self, piano_note_on: Callable[[int], None], piano_note_off: Callable[[int], None],
-                 drum_note_on: Callable[[int], None], drum_note_off: Callable[[int], None],
+    def __init__(self, piano_note_on: Callable[[int, int], None], piano_note_off: Callable[[int], None],
+                 drum_note_on: Callable[[int, int], None], drum_note_off: Callable[[int], None],
                  cc_callback: Callable[[int, int, int], None] | None = None) -> None:
         self._piano_note_on = piano_note_on
         self._piano_note_off = piano_note_off
@@ -68,11 +70,11 @@ class InputManager:
         source.record_cc_callback = self._record_cc_cb
         source.record_channel = self._record_channel
 
-    def _dispatch_note_on(self, role: str, note: int) -> None:
+    def _dispatch_note_on(self, role: str, note: int, velocity: int) -> None:
         if role == ROLE_PIANO:
-            self._piano_note_on(note)
+            self._piano_note_on(note, velocity)
         elif role == ROLE_DRUM_PADS:
-            self._drum_note_on(note)
+            self._drum_note_on(note, velocity)
 
     def _dispatch_note_off(self, role: str, note: int) -> None:
         if role == ROLE_PIANO:
@@ -158,6 +160,7 @@ class InputManager:
 
     def _detect_loop(self) -> None:
         missing_counts: dict[str, int] = {}
+        retry_at: dict[str, float] = {}
         while self._running:
             try:
                 current_ports = self._enumerator.get_ports()
@@ -165,14 +168,21 @@ class InputManager:
                     known_ports = set(self._rtmidi_inputs.keys())
 
                 for port in current_ports - known_ports:
+                    if time.monotonic() < retry_at.get(port, 0.0):
+                        continue
                     inp = RtMidiInput(port)
                     self._wire(inp)
                     saved = self._saved_device_settings.get(port)
                     if saved:
                         inp.load_dict(saved)
+                    if not inp.start():
+                        retry_at[port] = time.monotonic() + _OPEN_RETRY_S
+                        continue
+                    retry_at.pop(port, None)
+                    # Again, in case a recording started or stopped meanwhile.
+                    self._wire(inp)
                     with self._lock:
                         self._rtmidi_inputs[port] = inp
-                    inp.start()
 
                 for port in current_ports:
                     missing_counts.pop(port, None)
@@ -185,6 +195,7 @@ class InputManager:
                         with self._lock:
                             inp = self._rtmidi_inputs.pop(port, None)
                         if inp:
+                            self._saved_device_settings[port] = inp.to_dict()
                             inp.stop()
                         missing_counts.pop(port, None)
             except Exception as e:
@@ -203,8 +214,11 @@ class InputManager:
         ck_cfg = midi_cfg.get('__computer__', {})
         self.computer_keyboard.muted = ck_cfg.get('muted', False)
         if 'key_note_map' in ck_cfg:
-            self.computer_keyboard.key_note_map = {
-                int(k): v for k, v in ck_cfg['key_note_map'].items()}
+            try:
+                self.computer_keyboard.key_note_map = {
+                    int(k): int(v) for k, v in ck_cfg['key_note_map'].items()}
+            except (AttributeError, TypeError, ValueError) as e:
+                print(f'[InputManager] Ignoring invalid key_note_map in settings: {e}')
 
         dp_cfg = midi_cfg.get('__drum_pads__', {})
         self.drum_pads.muted = dp_cfg.get('muted', False)
@@ -212,7 +226,9 @@ class InputManager:
             self.drum_pads.pad_notes = list(dp_cfg['pad_notes'])
 
     def save_settings(self, settings: dict) -> None:
+        # Devices that aren't plugged in right now keep what was saved for them.
         midi_cfg: dict = {
+            **self._saved_device_settings,
             '__computer__': {
                 'muted': self.computer_keyboard.muted,
                 'key_note_map': {str(k): v for k, v in self.computer_keyboard.key_note_map.items()},

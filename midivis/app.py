@@ -21,6 +21,7 @@ engine and clears it.
 from __future__ import annotations
 
 import os
+import time
 
 import mido
 
@@ -30,7 +31,7 @@ from midivis.midi import analyze
 from midivis.midi import channel_remap
 from midivis.midi import load as midi_load
 from midivis.midi.instruments import drum_kit_name, gm_name
-from midivis.midi.model import TempoMap, Timeline
+from midivis.midi.model import MeterMap, TempoMap, Timeline
 from midivis.midi import quantize
 from midivis.midi.recorder import RecordState, Recorder
 from midivis.notation import engraver
@@ -45,6 +46,7 @@ class App:
         self.midi_path: str | None = None
         self.title: str = ''
         self.tempo_map: TempoMap | None = None
+        self.meter: MeterMap | None = None
         self.timeline: Timeline | None = None
         self.total_dur: float = 0.0
 
@@ -84,7 +86,22 @@ class App:
         self._preview_elapsed: float | None = None
 
         self.kb_notes: set[int] = set()
+        # Live notes (computer keyboard, on-screen keys, MIDI keyboards) sound on
+        # a channel the song doesn't use, so choosing an instrument for them,
+        # pedalling, etc. never affects the song. In drum mode they go to the
+        # percussion channel instead. See _live_channel.
         self._kb_channel = 0
+        self._live_program = 0
+        self._live_is_drum = False
+        self._live_pedal = 0
+        self._song_channels: set[int] = set()
+        # {(source, note): channel it was started on}, so it's also stopped there
+        # if the live channel changes while it's held.
+        self._live_on: dict[tuple[str, int], int] = {}
+
+        # Latest message for the user, see notify().
+        self.notice = ''
+        self.notice_time = 0.0
 
         # Milestone 5: recording + MIDI input. `input_manager` is assigned
         # externally by main.py (it needs bound methods on this App as
@@ -130,60 +147,91 @@ class App:
     def loaded(self) -> bool:
         return self.midi_path is not None
 
+    @property
+    def recording(self) -> bool:
+        return self.recorder.state == RecordState.RECORDING
+
+    def notify(self, message: str) -> None:
+        '''Tell the user something went wrong. Drawn over the UI for a while (see
+        render/toast.py); also printed.
+        '''
+        print(message)
+        self.notice = message
+        self.notice_time = time.monotonic()
+
     def load(self, path: str) -> bool:
+        '''Open a file. If anything about it is unusable, nothing changes and the
+        current file stays open.
+        '''
         try:
             mid = mido.MidiFile(path, clip=True)
+            if mid.type == 2:
+                raise ValueError('type 2 (independent patterns) files are not supported')
+            if not 0 < mid.ticks_per_beat < 0x8000:
+                raise ValueError('files with SMPTE timing are not supported')
+
+            tempo_map = TempoMap.from_midi(mid)
+            meter = MeterMap.from_midi(mid)
+            timeline = midi_load.load_timeline(mid, tempo_map)
+            total_dur = mid.length
+            note_events = [
+                (tempo_map.ticks_to_seconds(ne.start_tick),
+                 tempo_map.ticks_to_seconds(ne.end_tick),
+                 ne.note, ne.velocity, ne.track_id)
+                for ne in timeline.note_events
+            ]
+            tracks = midi_load.get_track_names(mid)
+            track_channels = midi_load.get_track_channels(mid)
+            instruments = midi_load.get_instruments(mid)
+            bpm = analyze.get_tempo(mid)
+            time_sig = analyze.get_time_signature(mid)
+            key_sig = analyze.get_key_signature(mid) or analyze.detect_key_signature(mid)
+            measure_times = midi_load.build_measure_times(tempo_map, meter, total_dur)
+            engraving = engraver.engrave(
+                timeline.note_events, tempo_map, meter, key_sig,
+                grid_denominator=self.notation_snap_grid)
+
+            remapped = channel_remap.remap(mid)
+            track_channels.update(remapped.channels)
+            midi_bytes = channel_remap.to_bytes(remapped.mid)
+            self._release_live_notes()   # before the engine or live channel change
+            if self.engine:
+                self.engine.load(midi_bytes, tempo_map)
         except Exception as e:
-            print(f'Failed to load MIDI: {e}')
+            self.notify(f'Could not open {os.path.basename(path)}: {e}')
             return False
 
         self.midi_path = path
         self.title = os.path.basename(path)
-        self.tempo_map = TempoMap.from_midi(mid)
-        self.total_dur = mid.length
-
-        self.timeline = midi_load.load_timeline(mid, self.tempo_map)
-        self._all_note_events = [
-            (self.tempo_map.ticks_to_seconds(ne.start_tick),
-             self.tempo_map.ticks_to_seconds(ne.end_tick),
-             ne.note, ne.velocity, ne.track_id)
-            for ne in self.timeline.note_events
-        ]
+        self.tempo_map, self.meter, self.timeline = tempo_map, meter, timeline
+        self.total_dur = total_dur
+        self._all_note_events = note_events
         self._flat_events = sorted(
-            [(s, 0, note, tid) for (s, e, note, vel, tid) in self._all_note_events]
-            + [(e, 1, note, tid) for (s, e, note, vel, tid) in self._all_note_events],
+            [(s, 0, note, tid) for (s, e, note, vel, tid) in note_events]
+            + [(e, 1, note, tid) for (s, e, note, vel, tid) in note_events],
             key=lambda ev: (ev[0], ev[1]))
-
-        self.tracks = midi_load.get_track_names(mid)
-        self.track_channels = midi_load.get_track_channels(mid)
-        self.instruments = midi_load.get_instruments(mid)
-        self.enabled_tracks = set(self.tracks.keys())
-        self.note_events = list(self._all_note_events)
-
-        self.bpm = analyze.get_tempo(mid)
-        self.time_sig = analyze.get_time_signature(mid)
-        self.key_sig = analyze.get_key_signature(mid) or analyze.detect_key_signature(mid)
-        self.measure_times = midi_load.build_measure_times(
-            self.bpm, self.time_sig[0], self.total_dur)
-
-        self.engraving = engraver.engrave(
-            self.timeline.note_events, self.tempo_map, self.time_sig, self.key_sig,
-            grid_denominator=self.notation_snap_grid)
+        self.tracks = tracks
+        self.track_channels = track_channels
+        self.instruments = instruments
+        self.enabled_tracks = set(tracks)
+        self.note_events = list(note_events)
+        self.bpm, self.time_sig, self.key_sig = bpm, time_sig, key_sig
+        self.measure_times = measure_times
+        self.engraving = engraving
+        self.channel_remap_warnings = remapped.warnings
+        self._midi_bytes = midi_bytes
 
         self._preview_elapsed = None
         self._reset_playback()
-        self.kb_notes = set()
         self._live_notes = {}
         self._live_note_events = []
 
-        mid_bytes, ch_remap, self.channel_remap_warnings = channel_remap.remap_channels(mid)
-        for tid, new_ch in ch_remap.items():
-            self.track_channels[tid] = {new_ch}
-
-        self._midi_bytes = mid_bytes
-        if self.engine:
-            self.engine.load(mid_bytes, self.tempo_map)
-            self._update_track_muting()
+        self._song_channels = {ne.channel for ne in timeline.note_events}
+        if mid.type == 1:
+            self._song_channels = set().union(*remapped.channels.values())
+        self._kb_channel = self._pick_live_channel(remapped.mid)
+        self._apply_live_voice()
+        self._update_track_muting()
         return True
 
     def set_engine(self, engine: AudioEngine) -> None:
@@ -198,6 +246,7 @@ class App:
                 engine.load(self._midi_bytes, self.tempo_map)
                 self._update_track_muting(engine)
                 engine.seek(self.elapsed)
+            self._apply_live_voice(engine)
         except Exception:
             engine.shutdown()
             raise
@@ -217,7 +266,7 @@ class App:
         self.notation_snap_grid = grid_denominator
         if self.timeline is not None:
             self.engraving = engraver.engrave(
-                self.timeline.note_events, self.tempo_map, self.time_sig, self.key_sig,
+                self.timeline.note_events, self.tempo_map, self.meter, self.key_sig,
                 grid_denominator=self.notation_snap_grid)
 
     # ------------------------------------------------------------------
@@ -244,29 +293,35 @@ class App:
         if self.elapsed >= self.total_dur - 0.001:
             self.engine.stop()
             self._reset_playback()
-        self._sync_event_index()
         self._rebuild_active_notes()
         self.engine.play()
+        # fluid_player resets the synth when it first starts a file.
+        self._apply_live_voice()
+
+    # A take is only meaningful against a song that keeps running, so the
+    # transport is locked while recording; stop_recording() ends both.
 
     def pause(self) -> None:
-        if not self.engine:
+        if not self.engine or self.recording:
             return
         self.engine.pause()
 
     def seek(self, seconds: float) -> None:
+        if self.recording:
+            return
         self._preview_elapsed = None
         if not self.engine:
             return
         self.engine.seek(max(0.0, min(seconds, self.total_dur)))
-        self._sync_event_index()
         self._rebuild_active_notes()
 
     def seek_preview(self, seconds: float) -> None:
         '''Visual-only position update — used during timeline drag, without
         calling into the engine (see the module docstring).
         '''
+        if self.recording:
+            return
         self._preview_elapsed = max(0.0, min(seconds, self.total_dur))
-        self._sync_event_index()
         self._rebuild_active_notes()
 
     def update(self) -> None:
@@ -336,32 +391,26 @@ class App:
         self.active_notes = set()
         self._active_note_counts = {}
 
-    def _sync_event_index(self) -> None:
-        '''Recompute _event_index to match the current elapsed after a
-        discontinuous jump (seek/seek_preview) rather than incrementing.
-        '''
-        self._event_index = 0
-        while (self._event_index < len(self._flat_events)
-               and self._flat_events[self._event_index][0] <= self.elapsed):
-            self._event_index += 1
-
     def _rebuild_active_notes(self) -> None:
-        self.active_notes = set()
-        self._active_note_counts = {}
+        '''Recompute active_notes for the current position, after a jump or a
+        change of enabled tracks. Sets _event_index in the same pass, from the same
+        clock reading, so update() continues exactly where this left off.
+        '''
+        self._reset_playback()
+        now = self.elapsed
         for t, kind, note, track_id in self._flat_events:
-            if t > self.elapsed:
+            if t > now:
                 break
-            if track_id not in self.enabled_tracks:
-                continue
-            self._apply_event(kind, note)
+            self._event_index += 1
+            if track_id in self.enabled_tracks:
+                self._apply_event(kind, note)
 
     def _extend_for_recording(self) -> None:
-        num, _den = self.time_sig
-        measure_dur = (60.0 / self.bpm) * num
-        while self.total_dur < self.elapsed + measure_dur * 4:
-            self.total_dur += measure_dur
-            i = len(self.measure_times)
-            self.measure_times.append((i, i * measure_dur))
+        measure = analyze.measure_seconds(self.bpm, self.time_sig)
+        if self.total_dur < self.elapsed + measure * 4:
+            self.total_dur = self.elapsed + measure * 8
+            self.measure_times = midi_load.build_measure_times(
+                self.tempo_map, self.meter, self.total_dur)
 
     # ------------------------------------------------------------------
     # Recording
@@ -378,20 +427,34 @@ class App:
         self._record_channel = channel
         self._live_notes = {}
         self._live_note_events = []
-        return self.recorder.arm(self.midi_path, track_name, {channel: program},
-                                  self.tempo_map, start_seconds=self.elapsed)
+        ok = self.recorder.arm(self.midi_path, track_name, {channel: program},
+                               self.tempo_map, start_seconds=self.elapsed)
+        if not ok:
+            self.notify(self.recorder.last_error)
+        return ok
 
-    def start_recording(self) -> None:
+    def start_recording(self) -> bool:
         if self.recorder.state != RecordState.ARMED:
-            return
-        initial_cc64 = self.input_manager.get_cc64_state() if self.input_manager else {}
-        self.recorder.start(initial_cc64)
+            return False
+        # Playback first: starting it can take a moment, or rewind from the end,
+        # and the take is timed by the engine's clock.
+        clock = None
+        if self.engine:
+            if not self.playing:
+                self.play()
+            if self.engine.get_status() == PlayerStatus.READY:
+                self.discard_recording()
+                self.notify('Cannot record: playback did not start (no audio device?)')
+                return False
+            clock = self.engine.get_clock_seconds
+        pedal_down = bool(self.input_manager) and any(
+            self.input_manager.get_cc64_state().values())
+        self.recorder.start({self._record_channel: pedal_down}, clock)
         if self.input_manager:
             self.input_manager.set_record_callbacks(
                 self._on_record_note_on, self._on_record_note_off,
                 self.recorder.record_control_change, record_channel=self._record_channel)
-        if not self.playing:
-            self.play()
+        return True
 
     def discard_recording(self) -> None:
         self.recorder.discard()
@@ -414,6 +477,11 @@ class App:
         ok = self.recorder.stop_and_save(quantize_grid, quantize_strength)
         if ok:
             self.load(self.midi_path)
+        else:
+            self.pause()
+            self._live_notes = {}
+            self._live_note_events = []
+            self.notify(self.recorder.last_error)
         return ok
 
     def _on_record_note_on(self, note: int, velocity: int, channel: int) -> None:
@@ -429,54 +497,99 @@ class App:
             self._live_note_events.append((start_s, end_s, note, vel))
 
     def preview_instrument(self, channel: int, program: int, is_drum: bool) -> None:
-        '''Called by the record-arm panel as the user changes channel/
-        program, so the instrument they're about to record with is audible
-        (and named in the properties panel) before recording actually
-        starts.
+        '''Called by the record-arm panel as the user changes channel/program: play
+        live notes with the instrument about to be recorded. `channel` is only
+        where they'll be *recorded*; they're heard on the live channel.
         '''
-        if self.engine and not is_drum:
-            self.engine.program_change(channel, program)
+        self._set_live_voice(program, is_drum)
         self._rec_preview_name = drum_kit_name(program) if is_drum else gm_name(program)
 
     def restore_preview(self) -> None:
+        self._set_live_voice(0, False)
         self._rec_preview_name = gm_name(0)
 
     # ------------------------------------------------------------------
-    # MIDI input passthrough (computer keyboard / hardware / drum pads)
+    # Live notes (computer keyboard / on-screen keys / hardware / drum pads).
+    # The input_*, drum_* and live_cc methods may be called from MIDI driver
+    # threads, and the engine may be swapped meanwhile: read self.engine once.
     # ------------------------------------------------------------------
 
-    def input_note_on(self, note: int, velocity: int = 100) -> None:
+    @property
+    def _live_channel(self) -> int:
+        return channel_remap.DRUM_CHANNEL if self._live_is_drum else self._kb_channel
+
+    def _pick_live_channel(self, mid: mido.MidiFile) -> int:
+        '''A channel the file never mentions, or at least has no notes on. If all
+        15 have notes, live notes have to share one.
+        '''
+        mentioned = {m.channel for t in mid.tracks for m in t if hasattr(m, 'channel')}
+        melodic = [ch for ch in range(15, -1, -1) if ch != channel_remap.DRUM_CHANNEL]
+        for used in (mentioned, self._song_channels):
+            for ch in melodic:
+                if ch not in used:
+                    return ch
+        return 0
+
+    def _set_live_voice(self, program: int, is_drum: bool) -> None:
+        if is_drum != self._live_is_drum:
+            self._release_live_notes()
+        self._live_program, self._live_is_drum = program, is_drum
+        self._apply_live_voice()
+
+    def _apply_live_voice(self, engine: AudioEngine | None = None) -> None:
+        engine = engine or self.engine
+        if not engine:
+            return
+        # There's only one percussion channel. If the song uses it, its kit wins.
+        if self._live_channel not in self._song_channels:
+            engine.program_change(self._live_channel, self._live_program)
+
+    def _live_note_on(self, source: str, channel: int, note: int, velocity: int) -> None:
+        self._live_on[source, note] = channel
         engine = self.engine
         if engine:
-            engine.note_on(self._kb_channel, note, velocity)
+            engine.note_on(channel, note, velocity)
+
+    def _live_note_off(self, source: str, note: int) -> None:
+        channel = self._live_on.pop((source, note), None)
+        engine = self.engine
+        if engine and channel is not None:
+            engine.note_off(channel, note)
+
+    def _release_live_notes(self) -> None:
+        for source, note in list(self._live_on):
+            self._live_note_off(source, note)
+        self.kb_notes = set()
+        self.input_notes = set()
+        self.drum_notes = set()
+        if self._live_pedal:
+            self.live_cc(0, 64, 0)
+
+    def input_note_on(self, note: int, velocity: int = 100) -> None:
+        self._live_note_on('input', self._live_channel, note, velocity)
         self.input_notes.add(note)
 
     def input_note_off(self, note: int) -> None:
-        engine = self.engine
-        if engine:
-            engine.note_off(self._kb_channel, note)
+        self._live_note_off('input', note)
         self.input_notes.discard(note)
 
     def drum_note_on(self, note: int, velocity: int = 100) -> None:
-        engine = self.engine
-        if engine:
-            engine.note_on(channel_remap.DRUM_CHANNEL, note, velocity)
+        self._live_note_on('drum', channel_remap.DRUM_CHANNEL, note, velocity)
         self.drum_notes.add(note)
 
     def drum_note_off(self, note: int) -> None:
-        engine = self.engine
-        if engine:
-            engine.note_off(channel_remap.DRUM_CHANNEL, note)
+        self._live_note_off('drum', note)
         self.drum_notes.discard(note)
 
-    def live_cc(self, channel: int, ctrl: int, value: int) -> None:
-        '''Live CC passthrough (hardware sustain-pedal parity, Plan Part
-        3.7) -- forwarded straight to the audio engine so FluidSynth's own
-        handling engages for live/preview notes, not just recorded ones.
+    def live_cc(self, _device_channel: int, ctrl: int, value: int) -> None:
+        '''Live CC passthrough (hardware sustain-pedal parity, Plan Part 3.7), sent
+        to the channel live notes sound on rather than the device's own.
         '''
+        if ctrl == 64:
+            self._live_pedal = value
         engine = self.engine
         if engine:
-            engine.cc(channel, ctrl, value)
+            engine.cc(self._live_channel, ctrl, value)
 
     # ------------------------------------------------------------------
     # Track list / mute
@@ -512,13 +625,11 @@ class App:
     # ------------------------------------------------------------------
 
     def kb_note_on(self, note: int) -> None:
-        if self.engine:
-            self.engine.note_on(self._kb_channel, note, 100)
+        self._live_note_on('kb', self._live_channel, note, 100)
         self.kb_notes.add(note)
 
     def kb_note_off(self, note: int) -> None:
-        if self.engine:
-            self.engine.note_off(self._kb_channel, note)
+        self._live_note_off('kb', note)
         self.kb_notes.discard(note)
 
     # ------------------------------------------------------------------
@@ -526,8 +637,9 @@ class App:
     # ------------------------------------------------------------------
 
     def shutdown(self) -> None:
-        if self.recorder.state == RecordState.RECORDING:
-            self.recorder.discard()
+        # main.py ends a recording before quitting; this is for crashes.
+        self.recorder.stop_and_save()
+        self.recorder.discard()
         if self.input_manager:
             self.input_manager.stop()
         engine, self.engine = self.engine, None

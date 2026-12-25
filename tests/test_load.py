@@ -3,9 +3,9 @@ import unittest
 import mido
 
 from midivis.midi.load import (
-    build_measure_times, get_instruments, get_track_channels, get_track_names, load_timeline,
+    build_measure_times, decode_text, encode_text, get_instruments, get_track_channels, get_track_names, load_timeline,
 )
-from midivis.midi.model import TempoMap
+from midivis.midi.model import MeterMap, TempoChange, TempoMap
 
 
 def _type1_midi(tracks, ticks_per_beat=480):
@@ -114,14 +114,34 @@ class TrackMetadataTest(unittest.TestCase):
 
 
 class BuildMeasureTimesTest(unittest.TestCase):
-    def test_covers_total_duration_plus_buffer(self):
-        # 120 BPM, 4/4 -> 2s per measure. 10s of audio should yield at least
-        # ceil(10/2) measures, plus the documented +2 buffer.
-        measures = build_measure_times(bpm=120.0, sig_num=4, total=10.0)
-        self.assertGreaterEqual(measures[-1][1], 10.0)
-        self.assertEqual(measures[0], (0, 0.0))
-        # Indices are contiguous starting at 0.
-        self.assertEqual([m[0] for m in measures], list(range(len(measures))))
+    def _times(self, meter=(), tempos=(), total=10.0):
+        return [t for _, t in build_measure_times(
+            TempoMap(480, [TempoChange(*c) for c in tempos]), MeterMap(480, list(meter)), total)]
+
+    def test_covers_total_duration(self):
+        times = self._times()
+        self.assertEqual(times, [0, 2, 4, 6, 8, 10, 12])
+
+    def test_denominator_counts(self):
+        self.assertEqual(self._times([(0, 2, 2)], total=3), [0, 2, 4])
+        self.assertEqual(self._times([(0, 6, 8)], total=2), [0, 1.5, 3.0])
+
+    def test_follows_tempo_changes(self):
+        self.assertEqual(self._times(tempos=[(1920, 1_000_000)], total=6), [0, 2, 6, 10])
+
+    def test_follows_meter_changes_and_restarts_off_the_barline(self):
+        self.assertEqual(self._times([(1920, 3, 4), (1920 + 960, 4, 4)], total=4), [0, 2, 3, 5])
+
+
+class TextTest(unittest.TestCase):
+    def test_round_trip(self):
+        for text in ('Piano', 'Fl\xfcgel', 'Klavier \u65e5\u672c'):
+            encoded = encode_text(text)
+            encoded.encode('latin-1')   # what mido needs
+            self.assertEqual(decode_text(encoded), text)
+
+    def test_control_characters_are_removed(self):
+        self.assertEqual(decode_text('Piano\0\n'), 'Piano')
 
 
 if __name__ == '__main__':

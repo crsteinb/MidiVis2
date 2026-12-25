@@ -4,7 +4,7 @@ The computer keyboard, each connected USB MIDI port, and the on-screen drum
 pad grid all funnel into this same shape so InputManager/App never need to
 special-case which kind of source produced an event:
 
-- `note_on_callback`/`note_off_callback` take `(role, note)` -- `role` is
+- `note_on_callback(role, note, velocity)`/`note_off_callback(role, note)`: `role` is
   one of input.roles' constants -- so a single physical device (a combo
   keys+pads controller) can feed both the piano pipeline and the drum-pad
   pipeline from different channels without InputManager needing two
@@ -30,7 +30,7 @@ class InputSource:
     def __init__(self) -> None:
         self.muted: bool = False
         self.active_notes: set[int] = set()
-        self.note_on_callback: Callable[[str, int], None] | None = None
+        self.note_on_callback: Callable[[str, int, int], None] | None = None
         self.note_off_callback: Callable[[str, int], None] | None = None
         self.record_note_on_callback: Callable[[int, int, int], None] | None = None
         self.record_note_off_callback: Callable[[int, int, int], None] | None = None
@@ -46,7 +46,11 @@ class InputSource:
         pass
 
     def release_all(self) -> None:
-        for note in list(self.active_notes):
-            if self.note_off_callback:
-                self.note_off_callback('', note)
-        self.active_notes.clear()
+        '''Let go of everything held, for the recording too: a source that is
+        muted or unplugged mid-note won't send the note-off itself.
+        '''
+        raise NotImplementedError
+
+    def _record_note_off(self, note: int) -> None:
+        if self.record_note_off_callback:
+            self.record_note_off_callback(note, 0, self.record_channel)

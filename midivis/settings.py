@@ -5,8 +5,10 @@ called out as "solid" in the rewrite plan) — write to a temp file then os.repl
 so a crash mid-write can't corrupt the settings file.
 '''
 
+import copy
 import os
 import json
+import shutil
 import tempfile
 
 SETTINGS_DIR = os.path.join(os.environ.get(
@@ -56,19 +58,49 @@ def load():
     try:
         with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        for k, v in _DEFAULTS.items():
-            if k not in data:
-                data[k] = v.copy() if isinstance(v, dict) else v
-            elif isinstance(v, dict):
-                for sub_k, sub_v in v.items():
-                    data[k].setdefault(sub_k, sub_v)
-        # Drop any recent files that no longer exist on disk
-        data['recent_files'] = [
-            p for p in data['recent_files'] if os.path.isfile(p)]
-        return data
+        if not isinstance(data, dict):
+            raise ValueError('not a JSON object')
     except Exception as e:
         print(f'Failed to load settings: {e}')
+        _keep_bad_file()
         return _defaults_copy()
+    _fill_in(data, _DEFAULTS)
+    # Drop any recent files that no longer exist on disk
+    data['recent_files'] = [
+        p for p in data['recent_files'] if isinstance(p, str) and os.path.isfile(p)]
+    return data
+
+
+def _fill_in(data, defaults):
+    '''Add missing keys and replace values of the wrong type, leaving the rest.'''
+    for k, default in defaults.items():
+        if k in data and _same_type(data[k], default):
+            if isinstance(default, dict):
+                _fill_in(data[k], default)
+            continue
+        if k in data:
+            print(f'Ignoring invalid setting {k!r}: {data[k]!r}')
+        data[k] = copy.deepcopy(default)
+
+
+def _same_type(value, default):
+    if isinstance(default, int):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, type(default))
+
+
+def _keep_bad_file():
+    '''The app saves settings right after loading them, so set an unreadable file
+    aside first: it may only have a typo in it.
+    '''
+    n = 1
+    while os.path.exists(path := f'{SETTINGS_FILE}.bad{n}'):
+        n += 1
+    try:
+        shutil.copy2(SETTINGS_FILE, path)
+        print(f'The unreadable settings file was kept as {path}')
+    except OSError as e:
+        print(f'Could not keep a copy of the unreadable settings file: {e}')
 
 
 def save(settings):
@@ -96,4 +128,4 @@ def add_recent_file(settings, path):
 
 
 def _defaults_copy():
-    return {k: (v.copy() if isinstance(v, dict) else v) for k, v in _DEFAULTS.items()}
+    return copy.deepcopy(_DEFAULTS)

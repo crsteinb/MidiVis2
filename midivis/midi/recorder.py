@@ -12,10 +12,18 @@ within a single tempo segment.
 
 Workflow (unchanged from the old recorder):
     recorder.arm(path, track_name, channel_programs, tempo_map, start_seconds)
-    recorder.start(initial_cc64)
+    recorder.start(initial_cc64, clock)
     # ... record_note_on / record_note_off / record_control_change ...
     recorder.stop_and_save(quantize_grid, quantize_strength)
     recorder.discard()
+
+`clock` returns the song position in seconds. Using the audio engine's (rather than
+timing the take separately) is what makes notes land where the user saw and heard
+them.
+
+A take can't be played again, so it is never thrown away because of an error: if it
+can't be added to the file, it's saved as a MIDI file of its own (see _rescue), and
+the original file is only ever replaced by a complete new one.
 '''
 from __future__ import annotations
 
@@ -29,7 +37,9 @@ from typing import Callable
 
 import mido
 
+from midivis import settings
 from midivis.midi import quantize
+from midivis.midi.load import encode_text
 from midivis.midi.model import TempoMap
 
 
@@ -48,7 +58,9 @@ class Recorder:
         self._channel_programs: dict[int, int] = {}
         self._tempo_map: TempoMap | None = None
         self._start_seconds: float = 0.0
-        self._t0: float = 0.0
+        self._clock: Callable[[], float] = time.perf_counter
+        self._t0: float = 0.0   # clock at start()
+        self.last_error: str = ''   # user-facing; set when arm()/stop_and_save() fail
         # [(t_sec, a, b, channel, kind)] kind in {'on', 'off', 'cc'}
         self._buffer: list[tuple[float, int, int, int, str]] = []
         self._lock = threading.Lock()
@@ -63,7 +75,7 @@ class Recorder:
     @property
     def elapsed(self) -> float:
         if self._state == RecordState.RECORDING:
-            return time.perf_counter() - self._t0
+            return max(0.0, self._clock() - self._t0)
         return 0.0
 
     @property
@@ -88,11 +100,15 @@ class Recorder:
         '''
         if self._state != RecordState.IDLE:
             return False
+        # Find out now, not after the performance, if the result can't be saved.
         work_path = canonical_path + '.work'
         try:
-            shutil.copy2(canonical_path, work_path)
+            with open(canonical_path, 'r+b'):
+                pass
+            shutil.copyfile(canonical_path, work_path)
         except OSError as e:
-            print(f'[Recorder] Failed to create working copy: {e}')
+            self.last_error = f'Cannot record into this file: {e.strerror or e}'
+            print(f'[Recorder] {self.last_error}')
             return False
 
         self._canonical_path = canonical_path
@@ -106,15 +122,21 @@ class Recorder:
         self._notify()
         return True
 
-    def start(self, initial_cc64: dict[int, bool] | None = None) -> None:
+    def start(self, initial_cc64: dict[int, bool] | None = None,
+              clock: Callable[[], float] | None = None) -> None:
+        '''`clock` defaults to real time counted from the armed position.'''
         if self._state != RecordState.ARMED:
             return
-        self._t0 = time.perf_counter()
+        if clock is None:
+            t0 = time.perf_counter() - self._start_seconds
+            clock = lambda: time.perf_counter() - t0   # noqa: E731
+        self._clock = clock
+        self._t0 = clock()
         self._state = RecordState.RECORDING
         if initial_cc64:
             for ch, held in initial_cc64.items():
                 if held:
-                    self._buffer.append((0.0, 64, 127, ch, 'cc'))
+                    self._buffer.append((self._t0 - self._start_seconds, 64, 127, ch, 'cc'))
         self._notify()
 
     def discard(self) -> None:
@@ -139,7 +161,7 @@ class Recorder:
     def _record(self, a: int, b: int, channel: int, kind: str) -> None:
         if self._state != RecordState.RECORDING:
             return
-        t = time.perf_counter() - self._t0
+        t = self._clock() - self._start_seconds
         with self._lock:
             self._buffer.append((t, a, b, channel, kind))
 
@@ -154,6 +176,7 @@ class Recorder:
         '''
         if self._state != RecordState.RECORDING:
             return False
+        end_seconds = self._clock()
         self._state = RecordState.IDLE
         self._notify()
 
@@ -163,21 +186,14 @@ class Recorder:
             self._cleanup_work_file()
             return True
 
-        try:
-            mf = mido.MidiFile(self._work_path)
-        except Exception as e:
-            print(f'[Recorder] Failed to read working copy: {e}')
-            self._cleanup_work_file()
-            return False
-
         track = mido.MidiTrack()
-        track.name = self._track_name
-        mf.tracks.append(track)
-        track.append(mido.MetaMessage('track_name', name=self._track_name, time=0))
+        track.append(mido.MetaMessage('track_name', name=encode_text(self._track_name), time=0))
         for ch, prog in sorted(self._channel_programs.items()):
             track.append(mido.Message('program_change', channel=ch, program=prog, time=0))
 
-        events = self._build_events(buffer, quantize_grid, quantize_strength)
+        events = self._build_events(
+            buffer, quantize_grid, quantize_strength,
+            max(0, self._tempo_map.seconds_to_ticks(end_seconds)))
         events.sort(key=lambda x: x[0])
         prev_tick = 0
         for abs_tick, msg in events:
@@ -187,18 +203,56 @@ class Recorder:
         track.append(mido.MetaMessage('end_of_track', time=0))
 
         try:
-            mf.save(self._work_path)
-            shutil.copy2(self._work_path, self._canonical_path)
+            # clip: accept what App.load accepts
+            mf = mido.MidiFile(self._work_path, clip=True)
+            if mf.type == 0:
+                _convert_to_type_1(mf)
+            mf.tracks.append(track)
+            _save_durably(mf, self._work_path)
+            os.replace(self._work_path, self._canonical_path)
         except Exception as e:
             print(f'[Recorder] Failed to save: {e}')
-            self._cleanup_work_file()
+            self._rescue(track, e)
             return False
 
-        self._cleanup_work_file()
+        self._work_path = None
         return True
 
+    def _rescue(self, track: mido.MidiTrack, error: Exception) -> None:
+        '''The take couldn't be added to the song: save it by itself, with the
+        song's tempo map so its timing is intact, next to the song or failing that
+        in the settings folder.
+        '''
+        self._cleanup_work_file()
+        mf = mido.MidiFile(type=1, ticks_per_beat=self._tempo_map.ticks_per_beat)
+        tempo = mido.MidiTrack()
+        tick = 0
+        for change in self._tempo_map.changes:
+            tempo.append(mido.MetaMessage(
+                'set_tempo', tempo=change.tempo_us, time=change.tick - tick))
+            tick = change.tick
+        mf.tracks += [tempo, track]
+
+        folder, name = os.path.split(self._canonical_path)
+        stem = os.path.splitext(name)[0]
+        for target in (folder, settings.SETTINGS_DIR):
+            try:
+                os.makedirs(target or '.', exist_ok=True)
+                n = 1
+                while os.path.exists(
+                        path := os.path.join(target, f'{stem} - recovered take {n}.mid')):
+                    n += 1
+                _save_durably(mf, path)
+            except Exception as e:
+                print(f'[Recorder] Could not save the take to {target}: {e}')
+                continue
+            self.last_error = f'Could not add the take to the song ({error}). Saved it as {path}'
+            print(f'[Recorder] {self.last_error}')
+            return
+        self.last_error = f'The take could not be saved anywhere: {error}'
+
     def _build_events(self, buffer: list[tuple[float, int, int, int, str]],
-                       quantize_grid: int, quantize_strength: float
+                       quantize_grid: int, quantize_strength: float, end_tick: int = 0
                        ) -> list[tuple[int, mido.Message]]:
         '''Convert the raw (t_sec, a, b, channel, kind) buffer into absolute-
         tick MIDI messages via the file's real TempoMap. note_on/note_off are
@@ -213,7 +267,7 @@ class Recorder:
         def to_tick(t_sec: float) -> int:
             if self._tempo_map is None:
                 return 0
-            return self._tempo_map.seconds_to_ticks(self._start_seconds + t_sec)
+            return max(0, self._tempo_map.seconds_to_ticks(self._start_seconds + t_sec))
 
         pending: dict[tuple[int, int], deque] = {}
         events: list[tuple[int, mido.Message]] = []
@@ -242,14 +296,25 @@ class Recorder:
                     'note_off', channel=channel, note=a, velocity=0, time=0)))
 
         # Any note_on left unmatched (recording stopped mid-note) -- keep it,
-        # unquantized, ending at the take's last converted tick.
+        # unquantized, held until recording stopped (end_tick).
         last_tick = max((t for t, _ in events), default=0)
+        last_tick = max(last_tick, end_tick)
+        # Likewise a pedal still down: left there, it would sustain everything after.
+        pedal: dict[int, int] = {}
+        for _, msg in events:
+            if msg.type == 'control_change' and msg.control == 64:
+                pedal[msg.channel] = msg.value
         for (note, channel), q in pending.items():
             for onset_tick, velocity in q:
                 events.append((onset_tick, mido.Message(
                     'note_on', channel=channel, note=note, velocity=velocity, time=0)))
                 events.append((max(onset_tick + 1, last_tick), mido.Message(
                     'note_off', channel=channel, note=note, velocity=0, time=0)))
+        last_tick = max((t for t, _ in events), default=0)
+        for channel, value in pedal.items():
+            if value >= 64:
+                events.append((last_tick, mido.Message(
+                    'control_change', channel=channel, control=64, value=0, time=0)))
         return events
 
     # ── Helpers ──────────────────────────────────────────────────────────
@@ -269,3 +334,38 @@ class Recorder:
                 cb(self._state)
             except Exception:
                 pass
+
+
+def _save_durably(mf: mido.MidiFile, path: str) -> None:
+    with open(path, 'wb') as f:
+        mf.save(file=f)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _convert_to_type_1(mf: mido.MidiFile) -> None:
+    '''Split a type 0 file's one track into a track of meta/sysex events plus one
+    per channel, since type 0 has no room for another track.
+    '''
+    shared = mido.MidiTrack()
+    by_channel: dict[int, mido.MidiTrack] = {}
+    last_tick: dict[int, int] = {}
+    tick = 0
+    for msg in mido.merge_tracks(mf.tracks):
+        tick += msg.time
+        if msg.type == 'end_of_track':
+            continue
+        ch = getattr(msg, 'channel', None)
+        if ch is None:
+            track = shared
+        elif ch in by_channel:
+            track = by_channel[ch]
+        else:
+            track = by_channel[ch] = mido.MidiTrack()
+            track.append(mido.MetaMessage('track_name', name=f'Channel {ch + 1}', time=0))
+        track.append(msg.copy(time=tick - last_tick.get(ch, 0)))
+        last_tick[ch] = tick
+    # Keep the song's full length, trailing silence included.
+    shared.append(mido.MetaMessage('end_of_track', time=tick - last_tick.get(None, 0)))
+    mf.type = 1
+    mf.tracks[:] = [shared] + [by_channel[ch] for ch in sorted(by_channel)]

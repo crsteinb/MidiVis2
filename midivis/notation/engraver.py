@@ -36,7 +36,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from midivis.midi import quantize, spelling
-from midivis.midi.model import NoteEvent, TempoMap
+from midivis.midi.model import MeterMap, NoteEvent, TempoMap
 
 StaffOf = Callable[[int], str]
 
@@ -110,7 +110,7 @@ def _group_chords(note_events: list[NoteEvent], staff_of: StaffOf,
 
 
 def _find_rests(chords: dict[tuple[int, str, int], list[NoteEvent]],
-                 ticks_per_beat: int, time_sig: tuple[int, int],
+                 ticks_per_beat: int, time_sig: tuple[int, int] | MeterMap,
                  tempo_map: TempoMap, total_ticks: int) -> list[EngravedRest]:
     '''Gaps in each (staff, track) lane, same "gap bigger than ~half a beat"
     heuristic as the old `_find_rests` — what's actually new is that the
@@ -160,7 +160,7 @@ _BEAMABLE = {'eighth', 'sixteenth', 'thirty_second'}
 
 
 def _beam_groups(notes: list[EngravedNote], rests: list[EngravedRest], ticks_per_beat: int,
-                   time_sig: tuple[int, int]) -> list[list[int]]:
+                   time_sig: tuple[int, int] | MeterMap) -> list[list[int]]:
     '''Bucket consecutive beamable notes sharing a (staff, track, measure,
     beat) into beam groups, same bucketing key as the old
     `_draw_beam_group`'s caller, just computed from exact ticks instead of
@@ -176,15 +176,14 @@ def _beam_groups(notes: list[EngravedNote], rests: list[EngravedRest], ticks_per
     it.
     '''
     beat_ticks = ticks_per_beat
-    measure_beats = time_sig[0]
+    meter = quantize.as_meter(ticks_per_beat, time_sig)
     buckets: dict[tuple[str, int, int, int], list[int]] = {}
     for i, n in enumerate(notes):
         if n.note_type not in _BEAMABLE or n.tuplet is not None:
             continue
-        beat_idx_total = n.start_tick // beat_ticks
-        measure_idx = beat_idx_total // measure_beats
-        beat_idx = beat_idx_total % measure_beats
-        key = (n.staff, n.track_id, measure_idx, beat_idx)
+        measure_start, _ = meter.measure_at(n.start_tick)
+        beat_idx = (n.start_tick - measure_start) // beat_ticks
+        key = (n.staff, n.track_id, measure_start, beat_idx)
         buckets.setdefault(key, []).append(i)
 
     rests_by_lane: dict[tuple[str, int], list[EngravedRest]] = {}
@@ -192,7 +191,7 @@ def _beam_groups(notes: list[EngravedNote], rests: list[EngravedRest], ticks_per
         rests_by_lane.setdefault((r.staff, r.track_id), []).append(r)
 
     groups: list[list[int]] = []
-    for (staff, track_id, _measure_idx, _beat_idx), idxs in buckets.items():
+    for (staff, track_id, _measure_start, _beat_idx), idxs in buckets.items():
         idxs.sort(key=lambda i: notes[i].start_tick)
         lane_rests = rests_by_lane.get((staff, track_id), ())
         run = [idxs[0]]
@@ -211,7 +210,7 @@ def _beam_groups(notes: list[EngravedNote], rests: list[EngravedRest], ticks_per
 
 
 def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
-            time_sig: tuple[int, int], key_sig: str | None,
+            time_sig: tuple[int, int] | MeterMap, key_sig: str | None,
             staff_of: StaffOf | None = None,
             grid_denominator: int = quantize.DEFAULT_SNAP_GRID) -> Engraving:
     staff_of = staff_of or default_staff_of

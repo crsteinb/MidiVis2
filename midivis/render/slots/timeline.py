@@ -27,6 +27,9 @@ class TimelineSlot(SlotBase):
     def handle_event(self, event, rect, app) -> bool:
         scrub_x, scrub_w = self._scrub_dim(rect)
 
+        if getattr(app, 'recording', False):
+            return False   # transport is locked, see App.pause
+
         if self._dragging:
             if event.type == pygame.MOUSEMOTION and app.loaded:
                 clamped = max(scrub_x, min(scrub_x + scrub_w - 1, event.pos[0]))

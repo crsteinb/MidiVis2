@@ -42,7 +42,7 @@ class DrumPadInput(InputSource):
         note = self.pad_notes[pad_index]
         self.active_notes.add(note)
         if self.note_on_callback:
-            self.note_on_callback(ROLE_DRUM_PADS, note)
+            self.note_on_callback(ROLE_DRUM_PADS, note, velocity)
         if self.record_note_on_callback:
             self.record_note_on_callback(note, velocity, self.record_channel)
 
@@ -57,8 +57,8 @@ class DrumPadInput(InputSource):
             self.record_note_off_callback(note, 0, self.record_channel)
 
     def release_all(self) -> None:
-        for pad_index in range(len(self.pad_notes)):
-            note = self.pad_notes[pad_index]
-            if note in self.active_notes and self.note_off_callback:
+        for note in list(self.active_notes):
+            if self.note_off_callback:
                 self.note_off_callback(ROLE_DRUM_PADS, note)
+            self._record_note_off(note)
         self.active_notes.clear()

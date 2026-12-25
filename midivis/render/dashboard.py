@@ -201,6 +201,8 @@ class _TrackDropdown:
         self.scroll_off = min(self.scroll_off, max_off)
 
         if event.type == pygame.MOUSEBUTTONDOWN:
+            if self.button_rect.collidepoint(event.pos):
+                return True   # the button itself toggles us; closing here would undo that
             if not panel.collidepoint(event.pos):
                 self.close()
                 return True
@@ -442,8 +444,6 @@ class _RecordArmPanel:
                 if event.key not in (pygame.K_RETURN, pygame.K_ESCAPE, pygame.K_TAB):
                     self._ensure_literal()
                 self._name.handle_key(event)
-                return 'consumed'
-            if event.type == pygame.KEYUP:
                 return 'consumed'
 
         if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
@@ -692,7 +692,7 @@ class Dashboard:
     # ── File operations ─────────────────────────────────────────────────
 
     def load_file(self, app, settings, path: str) -> bool:
-        self._abort_recording(app)
+        self._end_recording(app, settings)
         if app.load(path):
             cfg.add_recent_file(settings, path)
             self._enable_file_dependent_buttons()
@@ -722,7 +722,12 @@ class Dashboard:
             filetypes=[('MIDI Files', '*.mid'), ('All Files', '*.*')])
         root.destroy()
         if path:
-            _create_empty_midi(path)
+            self._end_recording(app, settings)
+            try:
+                _create_empty_midi(path)
+            except OSError as e:
+                app.notify(f'Could not create {path}: {e.strerror or e}')
+                return
             self.load_file(app, settings, path)
 
     # ── Main loop helpers ───────────────────────────────────────────────
@@ -735,13 +740,12 @@ class Dashboard:
     def handle_dropdown_event(self, event, app) -> bool:
         return self._dropdown.handle_event(event, app)
 
-    def _abort_recording(self, app) -> None:
-        '''Called before switching files (New/Open/Recent) -- an in-progress
-        recording or an open-but-not-yet-started arm panel can't survive a
-        file switch, so it's discarded rather than left dangling.
+    def _end_recording(self, app, settings) -> None:
+        '''Called once the user has settled on another file: a take in progress is
+        saved into the current one first, an open arm panel is dismissed.
         '''
         if app.recorder.state == RecordState.RECORDING:
-            app.discard_recording()
+            self.stop_recording(app, settings)
         elif self._arm_panel.visible:
             app.restore_preview()
         self._arm_panel.hide()
@@ -758,8 +762,19 @@ class Dashboard:
         if app.stop_recording(grid, strength):
             self._enable_file_dependent_buttons()
 
-    def handle_panel_event(self, event, app, settings, menu) -> bool:
-        # Arm panel takes priority over every other click while it's open.
+    def toggle_play(self, app, settings) -> None:
+        '''Play/Pause, or finish the take if recording.'''
+        if app.recorder.state == RecordState.RECORDING:
+            self.stop_recording(app, settings)
+        elif app.playing:
+            app.pause()
+        else:
+            app.play()
+
+    def handle_arm_panel_event(self, event, app, settings) -> bool:
+        '''The arm panel floats over the slots, so main.py offers it events before
+        them; handle_panel_event also calls this for callers that don't.
+        '''
         arm = self._arm_panel.handle_event(event, self._font)
         if arm == 'start':
             ch, prog = self._arm_panel.channel, self._arm_panel.program
@@ -779,14 +794,16 @@ class Dashboard:
             app.discard_recording()
             self._arm_panel.hide()
             return True
-        if arm == 'consumed':
+        return arm == 'consumed'
+
+    def handle_panel_event(self, event, app, settings, menu) -> bool:
+        if self.handle_arm_panel_event(event, app, settings):
             return True
 
         if self.btn_new.clicked(event):
             self._dropdown.close()
             if menu:
                 menu.close()
-            self._abort_recording(app)
             self.new_file_dialog(app, settings)
             return True
 
@@ -794,12 +811,11 @@ class Dashboard:
             self._dropdown.close()
             if menu:
                 menu.close()
-            self._abort_recording(app)
             self.open_file_dialog(app, settings)
             return True
 
         if self.btn_play.clicked(event):
-            app.pause() if app.playing else app.play()
+            self.toggle_play(app, settings)
             return True
 
         if self.btn_reset.clicked(event):

@@ -29,6 +29,7 @@ from __future__ import annotations
 import pygame
 
 from midivis.notation.glyphs import GlyphAtlas
+from midivis.midi.analyze import measure_seconds
 from midivis.render.slots.slot_base import SlotBase, draw_handle, HANDLE_W
 from midivis.render.widgets.scrollbar import VerticalScrollbar
 
@@ -67,17 +68,21 @@ class TraditionalSlot(SlotBase):
     def _scroll_info(self, rect, app):
         visible_h = rect.height
         engraving = getattr(app, 'engraving', None)
-        steps = []
+        above = below = 0   # furthest notes, in diatonic steps beyond each staff's bottom line
         if engraving:
             enabled = getattr(app, 'enabled_tracks', None)
             for n in engraving.notes:
                 if enabled is not None and n.track_id not in enabled:
                     continue
-                steps.extend(p[1] for p in n.pitches)
-        if not steps:
-            return visible_h, 0, False
-        span = (max(steps) - min(steps)) + 8   # padding steps
-        virtual_h = max(visible_h, int(span * LS / 2))
+                for _note, step, _acc in n.pitches:
+                    if n.staff == 'treble':
+                        above = max(above, step - TREBLE_REF_STEP)
+                    else:
+                        below = max(below, BASS_REF_STEP - step)
+        # draw() puts the page's middle one space below the treble staff, and the
+        # bass staff's bottom line six below that. Allow four more for a stem.
+        half = max((1 + above / 2 + 4) * LS, (6 + below / 2 + 4) * LS)
+        virtual_h = max(visible_h, int(2 * half))
         has_scroll = self._scrollbar.is_needed(virtual_h, visible_h)
         frac = max(0.0, min(1.0, getattr(app, 'trad_scroll', 0.5)))
         scroll_px = int(frac * (virtual_h - visible_h)) if has_scroll else 0
@@ -124,7 +129,7 @@ class TraditionalSlot(SlotBase):
         staff_w = rw - CLEF_W
         playhead_x = staff_x0 + int(staff_w * PH_RATIO)
         zoom = getattr(app, 'sheet_zoom', 1.0)
-        measure_dur = (60.0 / app.bpm) * app.time_sig[0]
+        measure_dur = measure_seconds(app.bpm, app.time_sig)
         pps = staff_w / (measure_dur * (MEASURES_VISIBLE / zoom))
         margin = _visibility_margin(measure_dur, pps)
 

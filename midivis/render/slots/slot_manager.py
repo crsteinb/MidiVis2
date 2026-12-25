@@ -97,7 +97,18 @@ class SlotManager:
 
     # ── Rendering ─────────────────────────────────────────────────────────
 
+    def _sync_properties_height(self, app) -> None:
+        '''The expanded panel's row count changes with the loaded file and the
+        connected devices, not just when it's toggled.
+        '''
+        props = self._slots.get('properties')
+        if props is not None and hasattr(props, 'expanded_height'):
+            self.set_height('properties', props.expanded_height(app)
+                            if getattr(app, 'properties_expanded', False)
+                            else props.fixed_height)
+
     def render(self, screen, content: pygame.Rect, app, fonts, settings) -> None:
+        self._sync_properties_height(app)
         rects = self.rects(content)
         for sid in self._order:
             r = rects.get(sid)
@@ -155,12 +166,7 @@ class SlotManager:
                     continue
                 result = slot.handle_event(event, r, app)
                 if slot_id == 'properties' and result == 'properties_toggle':
-                    props = self._slots.get('properties')
-                    if props is not None:
-                        new_h = (props.expanded_height(app)
-                                 if getattr(app, 'properties_expanded', False)
-                                 else props.fixed_height)
-                        self.set_height('properties', new_h)
+                    self._sync_properties_height(app)
                     consumed = True
                 elif slot_id == 'sheet' and isinstance(result, tuple) and result[0] == 'seek':
                     self._pending_seek += result[1]
