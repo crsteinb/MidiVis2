@@ -1,16 +1,15 @@
 '''AudioEngine: the interface both playback backends implement (Plan Part 3.1).
 
-Milestone 2 implements only FluidPlayerBackend (fluid_player.py). SequencerBackend
-(the sample-accurate custom engine) is Milestone 6 — it will sit behind this same
-interface so the app works with either "audio.backend" setting without the rest of
-the app knowing which one is active.
+FluidPlayerBackend (fluid_player.py) drives FluidSynth's own player;
+SequencerBackend (sequencer.py) is our own sample-accurate engine. factory.py picks
+one from the "audio.backend" setting; the rest of the app doesn't know which.
 
 get_clock_seconds() is the *authoritative* elapsed-time source. This is a deliberate
 change from the old MidiVis, where App owned a wall-clock timer
 (App._t0_ticks/pygame.time.get_ticks()) independent of the engine. Moving clock
 ownership into the engine means each backend can be honest about where its clock
 actually comes from — FluidPlayerBackend's is still wall-clock (documented, not a
-hidden gotcha; see fluid_player.py), while SequencerBackend's will be
+hidden gotcha; see fluid_player.py), while SequencerBackend's is
 samples-rendered/sample-rate, a true audio-derived clock.
 '''
 from __future__ import annotations
@@ -30,6 +29,8 @@ class PlayerStatus(Enum):
 
 @runtime_checkable
 class AudioEngine(Protocol):
+    backend_id: str   # the "audio.backend" setting value that selects this engine
+
     def load(self, midi_bytes: bytes, tempo_map: TempoMap) -> None:
         '''Load a MIDI file (already-serialized bytes) for playback.'''
         ...

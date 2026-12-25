@@ -4,8 +4,9 @@ Repo: C:\Users\crste\git\MidiVis2
 Plan: documentation/architecture/FullRewritePlan.md
 
 ## Current milestone
-6 — Sequencer backend (not started). See "Notes for the next session" below
-(placed right after Milestone 5's own notes) for scope and pointers.
+6 — Sequencer backend: **implemented, awaiting your testing and commit.** See
+"Milestone 6 progress" directly below. Once committed, the next milestone is
+7 (Practice mode); see "Notes for the next session (Milestone 7)" in that section.
 
 Milestone 5 (recording + MIDI input) is **done and closed out**: the core
 pipeline (recorder, quantization, channel-remap edge cases, full per-device-
@@ -20,6 +21,124 @@ further down) were deliberately left as acceptable-for-now gaps rather than
 blocking close-out — the underlying model/API for both is fully done and
 tested, just not editable from the UI yet; pick either up opportunistically
 whenever convenient, they don't block Milestone 6.
+
+## Milestone 6 progress (this session)
+
+Scope per Plan Part 4/3.1: build `SequencerBackend`, wire the `audio.backend`
+switch, validate side by side against the player backend. All three are done.
+`fluid_player` is still the default.
+
+**New dependency:** `sounddevice` (added to `requirements.txt`, and installed into
+the system Python 3.14 this session). Imported lazily, so the app still starts on
+the player backend without it.
+
+### New files
+- `midivis/audio/sequencer.py`: `SequencerBackend`. Its audio callback alternates
+  between sending due MIDI events and rendering up to the next one. Position is a
+  frame counter, so seeking is an assignment. The module docstring has four
+  threading rules; **read them before touching this file**, breaking them causes
+  dropouts or a deadlock.
+- `midivis/audio/devices.py`: PortAudio device enumeration (WASAPI, then
+  DirectSound, then MME) and stream opening, 40ms requested latency.
+- `midivis/audio/factory.py`: settings to engine. If the sequencer can't start at
+  launch, falls back to `fluid_player` without changing the saved setting.
+- `tools/compare_backends.py`: offline side-by-side comparison (needs numpy,
+  development only).
+- `tests/test_sequencer.py`, `tests/test_audio_factory.py`.
+
+### Changed files
+- `midivis/audio/fluidsynth_ffi.py`: more bindings; a second GIL-holding function
+  table (`rt`) for the audio callback; shared `create_synth()`; platform-specific
+  library/driver names (Plan 3.8). FluidSynth's warning level is now silenced with
+  NULL instead of a Python no-op, which could have deadlocked with the callback.
+- `midivis/audio/fluid_player.py`: `driver` argument (tried first, rest of the
+  chain still follows); uses `create_synth()`. Playback logic untouched.
+- `midivis/app.py`: `set_engine()` swaps engines live, keeping file, position,
+  mutes and play state.
+- `main.py`: new **Audio** menu (backend, plus Player Driver while the player
+  backend is active). Disabled while recording is armed or running.
+- `midivis/settings.py`: `audio.backend` (`fluid_player`), `audio.driver` (`auto`).
+- `midivis/audio/engine.py` (`backend_id`), `midivis/audio/setup.py` (shared
+  library name), `requirements.txt`, `tests/test_app.py`.
+
+### Deviations from the plan
+- **Events come from the MIDI bytes plus `TempoMap`, not from `Timeline`.**
+  `Timeline` only holds notes; the synth also needs programs, controllers, bends
+  and sysex.
+- **"Exact sample-frame" timing is really within 64 frames (1.3ms).** FluidSynth
+  applies events at its own 64-frame block starts. The error doesn't accumulate.
+- **The clock is frames rendered, smoothed between blocks.** Raw block steps made
+  frame-to-frame motion jitter by up to 14ms; it's now about 1.4ms. The clock can
+  run at most 30ms past rendered audio, so a stall still stops it.
+- **The clock leads what you hear by the output latency** (~50ms here), as the
+  player backend's does. Milestone 7 scoring will probably want to correct for it.
+- **No tempo scaling, looping or count-in.** The Plan mentions them under this
+  backend, but they are Milestone 7 features.
+- **No output-device picker**: always the system default output at the time the
+  sequencer is started or its stream reopened.
+- **Audio pauses while the window's title bar or border is held or dragged**, on
+  both backends. pygame keeps Python's GIL during Windows' modal move/size loop and
+  both backends need it to feed audio. The sequencer's clock pauses along with it.
+- A lost output device is only reopened by `play()`, so live input is silent until then.
+
+### Test results
+- `python -m unittest discover -s tests`: 262 passing.
+- **Backends compared on all 13 `midiTracks/` files**
+  (`python tools/compare_backends.py`, about 6s): identical note counts, every
+  note-on within 2.7ms, no drift from start to end, loudness within 0.2dB. It exits
+  with an error if limits are exceeded; checked by planting a 500ms delay. (Its
+  first version timed notes by their schedule and could not have caught one.)
+- **Real audio device, silent (gain 0), with the UI drawing at 60fps** on
+  UndertaleMegalovania: no dropouts; callbacks at most ~15ms late against
+  a 50ms buffer; the clock never ran backwards; 182 rapid seeks took 2.2ms at most.
+  Pause/resume, seek while paused, song end and replay, and reopening a stopped
+  stream all worked.
+- Rendering a 10ms block takes 0.62ms at worst (normal gain, three dense files).
+- `main.py` driven headlessly through the Audio menu while playing: player to
+  sequencer to player to dsound to sequencer, position kept each time.
+- **Not verified:** nobody has *listened* to it yet. Also untested: unplugging or
+  changing the audio device for real (only a simulated stream stop), recording
+  through this backend with live input, long sessions, and macOS/Linux.
+
+### Manual test steps for you to run
+1. `python -m pip install -r requirements.txt` if you use another Python environment.
+2. `python main.py`, play a file, then **Audio > Sequencer (sample-accurate)**.
+   Playback should continue from the same position and sound the same. Switch back
+   and forth a few times.
+3. On the sequencer: seek while playing, seek while paused then resume, and drag the
+   timeline. It should start at the right place with no stray notes.
+4. Mute and unmute tracks during playback, and play the computer keyboard over it.
+5. Listen for crackles during a dense file (UndertaleMegalovania) in the traditional
+   view. If there are any, raise `LATENCY_S` in `devices.py`. (Silence while dragging
+   or resizing the window is expected, see Deviations.) Dropouts are counted and
+   printed to the console on pause.
+6. Let a file play to its end: the last notes should ring out and the position reset
+   to 0. Press Space to replay.
+7. Record a short take on the sequencer, including past the end of the file.
+8. Unplug your audio output while playing: the playhead should stop. Pause, then
+   play, should resume on the new default device. (Only changing the Windows default
+   probably keeps playing on the old device; switch backends to pick up the new one.)
+9. Restart the app and confirm the chosen backend is still checked in the Audio menu.
+
+### Review fixes to Milestone 6
+Two review agents went over the code after it was written. Fixed as a result:
+clicks on disabled or dismissing menu items reached the timeline underneath
+(`menu.py`); a failed PortAudio re-initialization crashed `play()` and could not be
+recovered from; live instruments were lost on resume/seek in files with a GM/GS
+reset; Player Driver acted on the saved rather than the running backend; the device
+list went stale between uses; MIDI threads could call into a synth being deleted
+during a swap; a failed swap lost the old engine; sostenuto stayed down on pause;
+Play at the very end sometimes only rewound; WASAPI dropouts went undetected; menu
+checkmarks drew as an empty box.
+
+### Notes for the next session (Milestone 7)
+- Tempo scaling: `build_events()` turns ticks into frames, so scaling belongs there,
+  along with `get_clock_seconds()`/`seek()`, which are in unscaled song seconds.
+  Looping: `render()` is where the position advances. Neither exists for the player.
+- `Recorder` timestamps with its own `perf_counter()`, not the engine clock, so
+  scaled tempo would break recording unless that changes.
+- Still open from Milestone 5: the per-channel role picker, drum pad remap UI, and
+  the traditional view's live-recording overlay. They don't block anything.
 
 ## Post-Milestone-5 bugfixes (reported by user, fixed same session as reported)
 
@@ -2038,7 +2157,7 @@ Nothing from Milestone 4 was left in a partial state at the start of this sessio
 (the recorder's quantization reuses `quantize.py`'s tick-domain math directly, per the
 Milestone 4 notes' own forward-looking guidance).
 
-## Notes for the next session
+## Notes for the next session (superseded by "Milestone 6 progress" near the top, kept for history)
 
 Start Milestone 6 (Sequencer backend) per `FullRewritePlan.md` Part 4 and Part 3.1/3.8:
 build `SequencerBackend` behind the existing `AudioEngine` protocol (`midivis/audio/

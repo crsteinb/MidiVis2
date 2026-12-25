@@ -106,7 +106,7 @@ class Dropdown:
                 screen.blit(ar, (row.right - ar.get_width() - 6,
                                  row.top + (ROW_H - ar.get_height()) // 2))
             elif it.checked:
-                ck = font.render('✓', True, pal['menu_dim'])
+                ck = symbol_font(font.get_height()).render('✓', True, pal['menu_dim'])
                 screen.blit(ck, (row.right - ck.get_width() - 6, row.top + 4))
             y += ROW_H
 
@@ -155,8 +155,10 @@ class MenuBar:
 
     def handle_event(self, event, font) -> str | None:
         '''Returns a leaf item's id when one is selected, 'consumed' when the
-        event was swallowed without producing an action (e.g. closing a menu
-        via Escape), or None if the event wasn't ours.
+        event was swallowed without producing an action, or None if the event
+        wasn't ours. Any click on the bar, or anywhere while a menu is open, is
+        ours: menus overlap other widgets (notably the timeline), which must not
+        react to a click that hit or dismissed a menu.
         '''
         self._layout(font)
 
@@ -209,7 +211,7 @@ class MenuBar:
                     self._hover_idx = self._sub_hover_idx = None
                     self._sub_open_idx = None
                     self._sub_items = []
-                    return None
+                    return 'consumed'
 
             if self._open is None:
                 return None
@@ -223,7 +225,9 @@ class MenuBar:
                 sub_origin = self._sub_origin(top, anchor_y)
                 sub_drop = Dropdown(top.submenu_width)
                 hit_sub = sub_drop.hit_test(pos, sub_origin, self._sub_items)
-                if hit_sub is not None and self._sub_items[hit_sub].enabled:
+                if hit_sub is not None:
+                    if not self._sub_items[hit_sub].enabled:
+                        return 'consumed'
                     item_id = self._sub_items[hit_sub].id
                     self.close()
                     return item_id
@@ -232,12 +236,13 @@ class MenuBar:
             if hit is not None:
                 it = items[hit]
                 if it.submenu_fn is not None:
-                    return None   # opens on hover; click does nothing extra
-                if it.enabled:
-                    self.close()
-                    return it.id
+                    return 'consumed'   # opens on hover; click does nothing extra
+                if not it.enabled:
+                    return 'consumed'
+                self.close()
+                return it.id
             self.close()
-            return None
+            return 'consumed'
 
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and self._open:
             self.close()

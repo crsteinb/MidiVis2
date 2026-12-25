@@ -14,6 +14,7 @@ hard-won FluidSynth behavior, not incidental code to clean up.
 '''
 from __future__ import annotations
 
+import threading
 import time
 from ctypes import c_uint16
 
@@ -37,28 +38,35 @@ _SEEK_RETRY_ATTEMPTS = 150
 _SEEK_RETRY_DELAY_S = 0.001
 
 
+_SAMPLE_RATE = 44100
+
+
 class FluidPlayerBackend:
-    def __init__(self, bin_dir: str, soundfont: str) -> None:
+    backend_id = 'fluid_player'
+
+    def __init__(self, bin_dir: str, soundfont: str, driver: str = 'auto') -> None:
+        '''`driver` ('auto' or a FluidSynth driver name) is tried first; the rest
+        of the fallback chain still follows, so a bad choice can't cost audio.
+        '''
+        # Covers live calls (made from MIDI driver threads) and deletion of the synth.
+        self._live_lock = threading.Lock()
         self._ffi = ffi_mod.load(bin_dir)
         f = self._ffi.fn
 
-        self._settings = f['new_fluid_settings']()
-        if not self._settings:
-            raise RuntimeError('fluid_settings creation failed')
-        f['setint'](self._settings, b'audio.periods', 8)
-        f['setint'](self._settings, b'audio.period-size', 512)
+        self._settings, self._synth = ffi_mod.create_synth(
+            self._ffi, soundfont, _SAMPLE_RATE,
+            {b'audio.periods': 8, b'audio.period-size': 512})
 
-        self._synth = f['new_fluid_synth'](self._settings)
-        if not self._synth:
-            raise RuntimeError('fluid_synth creation failed')
-
-        sfid = f['sfload'](self._synth, soundfont.encode(), 1)
-        if sfid == -1:
-            raise RuntimeError(f'sfload failed: {soundfont}')
-        self._sfid = sfid
-
-        self._adriver, self.driver_name = ffi_mod.create_audio_driver(
-            self._ffi, self._settings, self._synth)
+        drivers = ffi_mod.DRIVERS
+        if driver in drivers:
+            drivers = (driver, *(d for d in drivers if d != driver))
+        try:
+            self._adriver, self.driver_name = ffi_mod.create_audio_driver(
+                self._ffi, self._settings, self._synth, drivers)
+        except RuntimeError:
+            f['delete_fluid_synth'](self._synth)
+            f['delete_fluid_settings'](self._settings)
+            raise
         print(f'[FluidPlayerBackend] audio driver: {self.driver_name}')
 
         self._player = None
@@ -257,23 +265,28 @@ class FluidPlayerBackend:
     # MIDI synthesis passthrough (keyboard/preview — bypasses the player + muting)
     # ------------------------------------------------------------------
 
+    def _live(self, name: str, *args) -> None:
+        with self._live_lock:
+            if self._synth:
+                self._ffi.fn[name](self._synth, *args)
+
     def note_on(self, channel: int, note: int, velocity: int) -> None:
-        self._ffi.fn['noteon'](self._synth, channel, note, velocity)
+        self._live('noteon', channel, note, velocity)
 
     def note_off(self, channel: int, note: int) -> None:
-        self._ffi.fn['noteoff'](self._synth, channel, note)
+        self._live('noteoff', channel, note)
 
     def cc(self, channel: int, ctrl: int, value: int) -> None:
-        self._ffi.fn['cc'](self._synth, channel, ctrl, value)
+        self._live('cc', channel, ctrl, value)
 
     def program_change(self, channel: int, program: int) -> None:
-        self._ffi.fn['prog'](self._synth, channel, program)
+        self._live('prog', channel, program)
 
     def all_notes_off(self, channel: int) -> None:
-        self._ffi.fn['notes_off'](self._synth, channel)
+        self._live('notes_off', channel)
 
     def all_sounds_off(self, channel: int) -> None:
-        self._ffi.fn['sounds_off'](self._synth, channel)
+        self._live('sounds_off', channel)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -291,9 +304,10 @@ class FluidPlayerBackend:
         if self._adriver:
             f['delete_fluid_audio_driver'](self._adriver)
             self._adriver = None
-        if self._synth:
-            f['delete_fluid_synth'](self._synth)
-            self._synth = None
+        with self._live_lock:
+            synth, self._synth = self._synth, None
+        if synth:
+            f['delete_fluid_synth'](synth)
         if self._settings:
             f['delete_fluid_settings'](self._settings)
             self._settings = None
