@@ -96,6 +96,15 @@ def _icon_record(screen, rect, enabled):
     pygame.draw.circle(screen, (min(c[0] + 40, 255), c[1], c[2]), (cx, cy), 9, 1)
 
 
+def _icon_practice(screen, rect, enabled):
+    '''Falling notes above a line.'''
+    cx, cy = rect.left + 18, rect.centery
+    c = (150, 130, 225) if enabled else (62, 56, 88)
+    for x, y, h in ((-9, -9, 8), (-2, -4, 9), (5, -8, 6)):
+        pygame.draw.rect(screen, c, (cx + x, cy + y, 5, h), border_radius=1)
+    pygame.draw.line(screen, c, (cx - 10, cy + 8), (cx + 10, cy + 8), 2)
+
+
 def _icon_keyboard_small(screen, rect, pal, active):
     '''Mini piano -- 4 white keys with 2 black-key nubs, centered in rect.'''
     c_white = pal['arm_toggle_border_active'] if active else pal['arm_toggle_border']
@@ -654,6 +663,9 @@ class Dashboard:
         # Tracks-offset bugfix re-derived (see FullRewriteStatus.md).
         self.btn_record = Button((self._BTN_X, y0 + 466, self._BTN_W, self._BTN_H), 'Record')
 
+        self.btn_practice = Button((self._BTN_X, y0 + 550, self._BTN_W, self._BTN_H), 'Practice')
+
+        self.btn_practice.enabled = False
         self.btn_play.enabled = False
         self.btn_reset.enabled = False
         self.btn_bars.enabled = False
@@ -663,7 +675,8 @@ class Dashboard:
         self.btn_bars.selected = True
 
         self._all_buttons = (self.btn_new, self.btn_open, self.btn_play, self.btn_reset,
-                              self.btn_bars, self.btn_traditional, self.btn_tracks, self.btn_record)
+                              self.btn_bars, self.btn_traditional, self.btn_tracks, self.btn_record,
+                              self.btn_practice)
         self._dropdown = _TrackDropdown(self.btn_tracks.rect, left_w)
         self._arm_panel = _RecordArmPanel(left_w, menu_h)
         self._font = None
@@ -688,6 +701,7 @@ class Dashboard:
         self.btn_traditional.enabled = True
         self.btn_tracks.enabled = True
         self.btn_record.enabled = True
+        self.btn_practice.enabled = True
 
     # ── File operations ─────────────────────────────────────────────────
 
@@ -830,6 +844,10 @@ class Dashboard:
             app.view = 'traditional'
             return True
 
+        if self.btn_practice.clicked(event):
+            app.set_practice_enabled(not app.practice.enabled)
+            return True
+
         if self.btn_tracks.clicked(event):
             if menu:
                 menu.close()
@@ -871,7 +889,7 @@ class Dashboard:
         title = small_font.render('MIDI VIS', True, pal['title'])
         screen.blit(title, (self._lw // 2 - title.get_width() // 2, pt + 6))
 
-        for dy in (154, 238, 372, 456):
+        for dy in (154, 238, 372, 456, 540):
             pygame.draw.line(screen, pal['sep'], (10, pt + dy), (self._lw - 10, pt + dy))
 
         self.btn_play.text = 'Pause' if app.playing else 'Play'
@@ -890,6 +908,8 @@ class Dashboard:
         self.btn_traditional.draw(screen, font, pal)
         self.btn_tracks.draw(screen, font, pal, _icon_tracks)
         self.btn_record.draw(screen, font, pal, _icon_record)
+        self.btn_practice.selected = app.practice.enabled
+        self.btn_practice.draw(screen, font, pal, _icon_practice)
 
         if app.loaded:
             n_en, n_tot = len(app.enabled_tracks), len(app.tracks)

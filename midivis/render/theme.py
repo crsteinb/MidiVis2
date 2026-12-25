@@ -135,6 +135,17 @@ THEMES: dict[str, dict] = {
         'arm_cancel_border':  (110, 58,  58),
         'arm_cancel_fg':      (255, 185, 185),
         'arm_record_dot':     (210, 45,  45),
+
+        # Practice mode. hit/miss are also used by the other views and the keyboard.
+        'practice_hit':      (70,  200, 110),
+        'practice_miss':     (235, 150, 40),
+        'practice_bg':       (20,  20,  25),
+        'practice_lane':     (28,  28,  35),
+        'practice_line':     (215, 218, 230),
+        'practice_right':    (80,  140, 220),
+        'practice_left':     (160, 110, 215),
+        'practice_other':    (56,  58,  70),
+        'practice_loop':     (120, 170, 235),
     },
     'light': {
         'handle':      (180, 178, 170),
@@ -247,6 +258,16 @@ THEMES: dict[str, dict] = {
         'arm_cancel_border':  (185, 120, 120),
         'arm_cancel_fg':      (140, 30,  30),
         'arm_record_dot':     (185, 40,  40),
+
+        'practice_hit':      (30,  145, 70),
+        'practice_miss':     (215, 115, 10),
+        'practice_bg':       (248, 246, 238),
+        'practice_lane':     (238, 235, 224),
+        'practice_line':     (90,  85,  75),
+        'practice_right':    (45,  85,  180),
+        'practice_left':     (125, 65,  170),
+        'practice_other':    (208, 204, 190),
+        'practice_loop':     (70,  115, 195),
     },
 }
 

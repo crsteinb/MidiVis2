@@ -36,6 +36,12 @@ from midivis.midi import quantize
 from midivis.midi.recorder import RecordState, Recorder
 from midivis.notation import engraver
 from midivis.notation.engraver import Engraving
+from midivis.practice.hands import filter_notes
+from midivis.practice.session import PracticeSession
+from midivis.render.widgets.mini_keyboard import FIRST_NOTE, LAST_NOTE
+
+# A count-in is one measure, but not of a 32/8 one.
+_MAX_COUNT_IN_BEATS = 12
 
 
 class App:
@@ -43,6 +49,11 @@ class App:
         self.engine = engine
         # What the engine was last given to play, so set_engine() can hand it over.
         self._midi_bytes: bytes | None = None
+        self.practice = PracticeSession()
+        # practice.audio_filter() of what the engine has loaded.
+        self._engine_filter: tuple | None = None
+        self._last_elapsed: float | None = None   # to notice the engine looping
+        self._scoring = False   # as of the latest update(); read by MIDI threads
         self.midi_path: str | None = None
         self.title: str = ''
         self.tempo_map: TempoMap | None = None
@@ -201,6 +212,7 @@ class App:
             self.notify(f'Could not open {os.path.basename(path)}: {e}')
             return False
 
+        same_song = path == self.midi_path
         self.midi_path = path
         self.title = os.path.basename(path)
         self.tempo_map, self.meter, self.timeline = tempo_map, meter, timeline
@@ -232,7 +244,24 @@ class App:
         self._kb_channel = self._pick_live_channel(remapped.mid)
         self._apply_live_voice()
         self._update_track_muting()
+        self.practice.set_song(timeline, tracks, measure_times, total_dur, same_song)
+        self._engine_filter = None
+        self._apply_practice()
         return True
+
+    def _load_into(self, engine: AudioEngine, position: float) -> None:
+        '''Give `engine` the current song and everything that applies to it.'''
+        midi_bytes = self._midi_bytes
+        audio_filter = self.practice.audio_filter()
+        if audio_filter is not None:
+            midi_bytes = filter_notes(midi_bytes, self.practice.should_sound)
+        engine.load(midi_bytes, self.tempo_map)
+        self._engine_filter = audio_filter
+        self._update_track_muting(engine)
+        engine.set_tempo_scale(self._tempo_scale_for(engine))
+        engine.set_loop(self._active_loop())
+        engine.seek(position)
+        self._apply_live_voice(engine)
 
     def set_engine(self, engine: AudioEngine) -> None:
         '''Swap audio engines mid-session, carrying over the loaded file,
@@ -243,10 +272,9 @@ class App:
         old, was_playing = self.engine, self.playing
         try:
             if self._midi_bytes is not None:
-                engine.load(self._midi_bytes, self.tempo_map)
-                self._update_track_muting(engine)
-                engine.seek(self.elapsed)
-            self._apply_live_voice(engine)
+                self._load_into(engine, max(0.0, self.elapsed))
+            else:
+                self._apply_live_voice(engine)
         except Exception:
             engine.shutdown()
             raise
@@ -254,7 +282,7 @@ class App:
         if old:
             old.shutdown()
         if was_playing:
-            self.play()
+            self.play(count_in=False)
 
     def set_notation_snap_grid(self, grid_denominator: int) -> None:
         '''Change the traditional view's "note accuracy threshold" and
@@ -285,16 +313,35 @@ class App:
             return 0.0
         return self.engine.get_clock_seconds()
 
-    def play(self) -> None:
+    @property
+    def heard_elapsed(self) -> float:
+        '''`elapsed`, minus the output latency: what's audible right now.'''
+        if self._preview_elapsed is not None or not self.engine:
+            return self.elapsed
+        return self.engine.get_heard_seconds()
+
+    def play(self, count_in: bool = True) -> None:
+        '''`count_in`: allow one, if practice mode has it on.'''
         if not self.loaded or not self.engine:
             return
         self._preview_elapsed = None
         # The tolerance covers engines that round positions to whole samples.
-        if self.elapsed >= self.total_dur - 0.001:
+        loop = self._active_loop()
+        if loop:
+            if not loop[0] - 0.001 <= self.elapsed < loop[1] - 0.001:
+                self.engine.seek(loop[0])
+                self.practice.begin(loop[0])
+        elif self.elapsed >= self.total_dur - 0.001:
             self.engine.stop()
             self._reset_playback()
         self._rebuild_active_notes()
-        self.engine.play()
+        self._last_elapsed = None
+        if not self.playing:
+            if self.elapsed == 0.0:   # the previous run's score stays up until now
+                self.practice.begin(0.0)
+            else:
+                self.practice.resume(self.elapsed)
+        self.engine.play(self._count_in_clicks() if count_in else ())
         # fluid_player resets the synth when it first starts a file.
         self._apply_live_voice()
 
@@ -312,8 +359,14 @@ class App:
         self._preview_elapsed = None
         if not self.engine:
             return
-        self.engine.seek(max(0.0, min(seconds, self.total_dur)))
+        seconds = max(0.0, min(seconds, self.total_dur))
+        loop = self._active_loop()
+        if loop and self.playing and not loop[0] <= seconds < loop[1]:
+            seconds = loop[0]   # as play() does
+        self.engine.seek(seconds)
+        self._last_elapsed = None
         self._rebuild_active_notes()
+        self.practice.begin(seconds)
 
     def seek_preview(self, seconds: float) -> None:
         '''Visual-only position update — used during timeline drag, without
@@ -338,16 +391,32 @@ class App:
         `total_dur`/`measure_times` to match instead of leaving the timeline
         UI stuck at the file's old end.
         '''
+        self._scoring = self.practice.enabled and self.playing and not self.recording
         if self.engine and self.engine.get_status() == PlayerStatus.DONE:
             if self.recorder.state == RecordState.RECORDING:
                 self._extend_for_recording()
+            elif self._active_loop():
+                self._loop_by_seeking()   # the loop goes up to the song's very end
             else:
+                self.practice.finish(self.tempo_scale)
                 self.engine.stop()
                 self._reset_playback()
                 return
         if self._preview_elapsed is not None:
             return   # frozen at the drag-preview position; nothing to advance
         elapsed = self.elapsed
+        if self.playing:
+            loop = self._active_loop()
+            if loop:
+                if (self._last_elapsed is not None
+                        and self._last_elapsed - elapsed > (loop[1] - loop[0]) / 2):
+                    self._rebuild_active_notes()   # the engine jumped back
+                elif not self.engine.practice_timing and elapsed >= loop[1]:
+                    self._loop_by_seeking()
+                    elapsed = self.elapsed
+            self._last_elapsed = elapsed
+            if self._scoring:
+                self.practice.update(self.heard_elapsed, self.tempo_scale)
         while (self._event_index < len(self._flat_events)
                and self._flat_events[self._event_index][0] <= elapsed):
             _, kind, note, track_id = self._flat_events[self._event_index]
@@ -405,6 +474,93 @@ class App:
             if track_id in self.enabled_tracks:
                 self._apply_event(kind, note)
 
+    # ------------------------------------------------------------------
+    # Practice mode
+    # ------------------------------------------------------------------
+
+    @property
+    def tempo_scale(self) -> float:
+        '''The speed the song actually plays at, 1.0 = as written.'''
+        return self._tempo_scale_for(self.engine)
+
+    def _tempo_scale_for(self, engine: AudioEngine | None) -> float:
+        if engine is None or not engine.practice_timing or not self.practice.enabled:
+            return 1.0
+        return self.practice.tempo_percent / 100
+
+    def set_practice_enabled(self, enabled: bool) -> None:
+        if self.change_practice(enabled=enabled) and enabled and self.bars_scroll == 0.0:
+            # The practice slot halves the bars view, which starts scrolled to the
+            # highest notes. Unless the user has scrolled it, show the song's.
+            pitches = [n[2] for n in self.practice.notes]
+            if pitches:
+                middle = (min(pitches) + max(pitches)) / 2
+                self.bars_scroll = max(0.0, min(1.0, (LAST_NOTE - middle) / (LAST_NOTE - FIRST_NOTE)))
+
+    def change_practice(self, **changes) -> bool:
+        '''Change PracticeSession settings and put them into effect.'''
+        if self.recorder.state != RecordState.IDLE:
+            self.notify('Practice settings can\'t be changed while recording.')
+            return False
+        self.practice.configure(**changes)
+        self._apply_practice(restart=bool(changes.keys() - {'tempo_percent', 'count_in'}))
+        return True
+
+    def _apply_practice(self, restart: bool = True) -> None:
+        if not self.engine or self._midi_bytes is None:
+            return
+        if self.recorder.state != RecordState.IDLE:
+            return   # reloading would break the take; applied again when it ends
+        if self.practice.audio_filter() != self._engine_filter:
+            was_playing = self.playing
+            self.engine.pause()   # also settles the position if counting in
+            self._release_live_notes()   # loading resets the synth
+            self._load_into(self.engine, self.elapsed)
+            if was_playing:
+                self.play(count_in=False)
+        self.engine.set_tempo_scale(self.tempo_scale)
+        loop = self._active_loop()
+        self.engine.set_loop(loop)
+        if restart:
+            if loop and self.playing and not loop[0] <= self.elapsed < loop[1]:
+                self.seek(loop[0])
+            else:
+                self.practice.begin(max(0.0, self.elapsed))
+
+    def _active_loop(self) -> tuple[float, float] | None:
+        # A take is recorded straight through.
+        return self.practice.loop_seconds if self.recorder.state == RecordState.IDLE else None
+
+    def _loop_by_seeking(self) -> None:
+        start = self._active_loop()[0]
+        if self.engine.get_status() == PlayerStatus.DONE:
+            # fluid_player would audibly restart from the top; its play() hides that.
+            self.engine.pause()
+            self.engine.seek(start)
+            self.engine.play()
+        else:
+            self.engine.seek(start)
+        self._rebuild_active_notes()
+
+    def _count_in_clicks(self) -> list[tuple[float, bool]]:
+        '''One measure of beats leading up to the current position.'''
+        if not (self.practice.enabled and self.practice.count_in
+                and self.engine.practice_timing) or self.playing:
+            return []
+        # Rounded up a tick: on a barline, it's the measure that starts there.
+        tick = self.tempo_map.seconds_to_ticks(self.elapsed) + 1
+        num, den = self.meter.signature_at(tick)
+        beat = self.tempo_map.tempo_at_tick(tick) / 1e6 * 4 / den
+        n = min(num, _MAX_COUNT_IN_BEATS)
+        return [((n - i) * beat, i == 0) for i in range(n)]
+
+    def _score_press(self, note: int) -> None:
+        '''Any thread. Must come before anything slow, so the time is right.'''
+        engine = self.engine
+        self.practice.feedback.pop(note, None)
+        if engine and self._scoring:
+            self.practice.press(engine.get_heard_seconds(), note)
+
     def _extend_for_recording(self) -> None:
         measure = analyze.measure_seconds(self.bpm, self.time_sig)
         if self.total_dur < self.elapsed + measure * 4:
@@ -440,8 +596,9 @@ class App:
         # and the take is timed by the engine's clock.
         clock = None
         if self.engine:
+            self.engine.set_loop(None)
             if not self.playing:
-                self.play()
+                self.play(count_in=False)
             if self.engine.get_status() == PlayerStatus.READY:
                 self.discard_recording()
                 self.notify('Cannot record: playback did not start (no audio device?)')
@@ -458,6 +615,7 @@ class App:
 
     def discard_recording(self) -> None:
         self.recorder.discard()
+        self._apply_practice()   # looping was off
         if self.input_manager:
             self.input_manager.set_record_callbacks(None, None)
         self.restore_preview()
@@ -479,6 +637,7 @@ class App:
             self.load(self.midi_path)
         else:
             self.pause()
+            self._apply_practice()
             self._live_notes = {}
             self._live_note_events = []
             self.notify(self.recorder.last_error)
@@ -566,6 +725,7 @@ class App:
             self.live_cc(0, 64, 0)
 
     def input_note_on(self, note: int, velocity: int = 100) -> None:
+        self._score_press(note)
         self._live_note_on('input', self._live_channel, note, velocity)
         self.input_notes.add(note)
 
@@ -610,6 +770,8 @@ class App:
         self.note_events = [e for e in self._all_note_events if e[4] in self.enabled_tracks]
         self._rebuild_active_notes()
         self._update_track_muting()
+        self.practice.set_enabled_tracks(self.enabled_tracks)
+        self._apply_practice()
 
     def _update_track_muting(self, engine: AudioEngine | None = None) -> None:
         engine = engine or self.engine
@@ -625,6 +787,7 @@ class App:
     # ------------------------------------------------------------------
 
     def kb_note_on(self, note: int) -> None:
+        self._score_press(note)
         self._live_note_on('kb', self._live_channel, note, 100)
         self.kb_notes.add(note)
 

@@ -119,6 +119,16 @@ class KeyboardSlot(SlotBase):
         draw_handle(screen, rect.x, rect.y, rect.height, pal)
         pygame.draw.rect(screen, pal['key_bg'], (kx, rect.y, rect.width - HANDLE_W, rect.height))
 
+        # In practice mode, held keys show whether they were right.
+        practice = getattr(app, 'practice', None)
+        feedback = practice.feedback if practice and practice.enabled else {}
+        held = app.kb_notes | getattr(app, 'input_notes', set())
+
+        def active_color(note):
+            if note in held and note in feedback:
+                return pal['practice_hit'] if feedback[note] else pal['practice_miss']
+            return pal['key_active']
+
         def key_rect(note):
             wi = white_index(note) - fwi
             if is_black(note):
@@ -129,14 +139,14 @@ class KeyboardSlot(SlotBase):
         for note in range(FIRST_NOTE, LAST_NOTE + 1):
             if not is_black(note):
                 r = key_rect(note)
-                c = pal['key_active'] if note in active_notes else pal['key_white']
+                c = active_color(note) if note in active_notes else pal['key_white']
                 pygame.draw.rect(screen, c, r)
                 pygame.draw.rect(screen, pal['key_black'], r, 1)
 
         for note in range(FIRST_NOTE, LAST_NOTE + 1):
             if is_black(note):
                 r = key_rect(note)
-                c = pal['key_active'] if note in active_notes else pal['key_black']
+                c = active_color(note) if note in active_notes else pal['key_black']
                 pygame.draw.rect(screen, c, r)
 
         font = fonts.get('small') if fonts else None

@@ -118,6 +118,10 @@ class MeterMap:
                     changes.append((tick, msg.numerator, msg.denominator))
         return cls(mid.ticks_per_beat, changes)
 
+    def signature_at(self, tick: int) -> tuple[int, int]:
+        i = max(0, bisect.bisect_right(self._ticks, tick) - 1)
+        return self.changes[i][1:]
+
     def measure_at(self, tick: int) -> tuple[int, int]:
         '''(start, end) ticks of the measure containing `tick`.'''
         i = max(0, bisect.bisect_right(self._ticks, tick) - 1)

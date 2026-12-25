@@ -27,7 +27,7 @@ from midivis.render import fonts as fonts_mod
 from midivis.render import toast
 from midivis.render.dashboard import Dashboard
 from midivis.render.slots import (
-    DrumPadSlot, KeyboardSlot, PropertiesSlot, SheetSlot, SlotManager, TimelineSlot)
+    DrumPadSlot, KeyboardSlot, PracticeSlot, PropertiesSlot, SheetSlot, SlotManager, TimelineSlot)
 from midivis.render.theme import get_theme
 from midivis.render.widgets.menu import MenuBar, MenuItem, TopMenu
 
@@ -88,11 +88,13 @@ def run() -> None:
         cc_callback=app.live_cc)
     app.input_manager.load_settings(user_settings)
     app.input_manager.start()
+    app.practice.load_settings(user_settings.get('practice', {}))
 
     dashboard = Dashboard(left_w=LEFT_W, menu_h=MENU_H)
     slot_manager = SlotManager([
         TimelineSlot(),
         SheetSlot(),
+        PracticeSlot(),   # shown while practice mode is on, see the main loop
         KeyboardSlot(),
         DrumPadSlot(),
         PropertiesSlot(),
@@ -176,7 +178,8 @@ def run() -> None:
                 for value, label in _SNAP_GRID_OPTIONS]
 
     def _slots_items() -> list[MenuItem]:
-        entries = [('timeline', 'Timeline'), ('sheet', 'Sheet'), ('keyboard', 'Keyboard'),
+        entries = [('timeline', 'Timeline'), ('sheet', 'Sheet'),
+                   ('practice', 'Practice'), ('keyboard', 'Keyboard'),
                    ('drum_pads', 'Drum Pads'), ('properties', 'Properties')]
         return [MenuItem(f'slot_toggle:{sid}', label, checked=slot_manager.is_visible(sid))
                 for sid, label in entries]
@@ -195,9 +198,14 @@ def run() -> None:
         TopMenu('audio', 'Audio', _audio_items, width=230, submenu_width=140),
     ], height=MENU_H)
 
+    def _sync_practice_slot() -> None:
+        if slot_manager.is_visible('practice') != app.practice.enabled:
+            slot_manager.toggle_visible('practice')
+
     def _cleanup() -> None:
         if app.input_manager:
             app.input_manager.save_settings(user_settings)
+            app.practice.save_settings(user_settings.setdefault('practice', {}))
             cfg.save(user_settings)
         app.shutdown()
 
@@ -260,6 +268,9 @@ def run() -> None:
                 # fallback, so the saved backend may still be the sequencer.
                 _change_audio(backend='fluid_player', driver=action[len('audio_driver:'):])
                 continue
+            if action == 'slot_toggle:practice':
+                app.set_practice_enabled(not app.practice.enabled)
+                continue
             if action and action.startswith('slot_toggle:'):
                 slot_manager.toggle_visible(action[len('slot_toggle:'):])
                 continue
@@ -277,6 +288,7 @@ def run() -> None:
             if dashboard.handle_arm_panel_event(event, app, user_settings):
                 continue
 
+            _sync_practice_slot()
             slot_manager.handle_event(
                 event, content, app,
                 pre_reorder_cb=lambda e: dashboard.handle_dropdown_event(e, app),
@@ -315,6 +327,7 @@ def run() -> None:
             app.seek(app.elapsed + seek_delta)
 
         app.update()
+        _sync_practice_slot()
         pal = get_theme(user_settings)
         screen.fill((10, 10, 18))   # barely visible -- panels fully cover the window
         slot_manager.render(screen, content, app, fonts, user_settings)

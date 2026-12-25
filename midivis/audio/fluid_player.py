@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Sequence
 from ctypes import c_uint16
 
 from midivis.audio import fluidsynth_ffi as ffi_mod
@@ -39,10 +40,14 @@ _SEEK_RETRY_DELAY_S = 0.001
 
 
 _SAMPLE_RATE = 44100
+_PERIODS, _PERIOD_SIZE = 8, 512
+# Assumes the driver keeps its whole buffer filled; the real figure isn't available.
+_OUTPUT_LATENCY_S = _PERIODS * _PERIOD_SIZE / _SAMPLE_RATE
 
 
 class FluidPlayerBackend:
     backend_id = 'fluid_player'
+    practice_timing = False
 
     def __init__(self, bin_dir: str, soundfont: str, driver: str = 'auto') -> None:
         '''`driver` ('auto' or a FluidSynth driver name) is tried first; the rest
@@ -55,7 +60,7 @@ class FluidPlayerBackend:
 
         self._settings, self._synth = ffi_mod.create_synth(
             self._ffi, soundfont, _SAMPLE_RATE,
-            {b'audio.periods': 8, b'audio.period-size': 512})
+            {b'audio.periods': _PERIODS, b'audio.period-size': _PERIOD_SIZE})
 
         drivers = ffi_mod.DRIVERS
         if driver in drivers:
@@ -93,6 +98,7 @@ class FluidPlayerBackend:
         self._playing = False
         self._elapsed = 0.0             # cached elapsed seconds while paused/stopped
         self._t0: float | None = None   # perf_counter() origin while playing
+        self._started_at = 0.0          # position of the latest play or seek
 
     # ------------------------------------------------------------------
     # Loading
@@ -116,7 +122,7 @@ class FluidPlayerBackend:
     # Playback control
     # ------------------------------------------------------------------
 
-    def play(self) -> None:
+    def play(self, count_in: Sequence[tuple[float, bool]] = ()) -> None:
         if not self._player:
             return
         ticks = self._tempo_map.seconds_to_ticks(self._elapsed) if self._tempo_map else 0
@@ -125,6 +131,7 @@ class FluidPlayerBackend:
         f['player_play'](self._player)  # ensures PLAYING state; no-op if already there
         f['player_set_cb'](self._player, self._midi_cb, None)
         self._t0 = time.perf_counter() - self._elapsed
+        self._started_at = self._elapsed
         self._playing = True
 
     def pause(self) -> None:
@@ -150,7 +157,7 @@ class FluidPlayerBackend:
         self._elapsed = 0.0
 
     def seek(self, seconds: float) -> None:
-        self._elapsed = max(0.0, seconds)
+        self._elapsed = self._started_at = max(0.0, seconds)
         if not self._player:
             return
         ticks = self._tempo_map.seconds_to_ticks(self._elapsed) if self._tempo_map else 0
@@ -228,6 +235,18 @@ class FluidPlayerBackend:
         if self._playing and self._t0 is not None:
             return time.perf_counter() - self._t0
         return self._elapsed
+
+    def get_heard_seconds(self) -> float:
+        now = self.get_clock_seconds()
+        if not self._playing:
+            return now
+        return max(min(self._started_at, now), now - _OUTPUT_LATENCY_S)
+
+    def set_tempo_scale(self, scale: float) -> None:
+        pass   # see practice_timing
+
+    def set_loop(self, loop: tuple[float, float] | None) -> None:
+        pass
 
     def get_status(self) -> PlayerStatus:
         '''Reports READY whenever we've paused/stopped ourselves, regardless of what

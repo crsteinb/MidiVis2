@@ -15,6 +15,12 @@ Precision: FluidSynth itself renders in 64-frame blocks and applies events at
 block starts, so an event sounds at most 64 frames (~1.3ms at 48kHz) after its
 exact frame. That error is per-event and never accumulates.
 
+Time: three units. *Song seconds* are what every public method takes and returns.
+*Frames* are what gets rendered: song seconds / tempo scale * sample rate, so
+changing the practice tempo just recomputes the frame of every event (pitch is
+unaffected: notes are re-synthesized, not stretched). While a loop repeats, _pos
+jumps back, so the clock runs on *unwrapped* frames, which don't (see _Clock).
+
 Threading: four rules, all load-bearing.
 1. The callback holds the GIL for its whole duration (it uses the `rt` PyDLL
    function table). A normal ctypes call drops the GIL, and getting it back can
@@ -40,6 +46,7 @@ import ctypes
 import io
 import threading
 import time
+from collections.abc import Sequence
 
 import mido
 
@@ -57,12 +64,16 @@ _ORDERED_CCS = frozenset({0, 32, 6, 38, 96, 97, 98, 99, 100, 101, 121, 124, 125,
 _SILENCING_CCS = frozenset({120, 123})
 
 
-def build_events(midi_bytes: bytes, tempo_map: TempoMap,
-                 sample_rate: int) -> tuple[list[int], list[mido.Message], int]:
-    '''Flatten a MIDI file to (frames, messages, end_frame): parallel lists
-    sorted by time, simultaneous events kept in track order (the order
-    fluid_player sends them in). end_frame is the file's last event of any kind,
-    including end_of_track, matching when fluid_player reports DONE.
+def to_frame(seconds: float, sample_rate: int, scale: float = 1.0) -> int:
+    return round(seconds / scale * sample_rate)
+
+
+def read_events(midi_bytes: bytes,
+                tempo_map: TempoMap) -> tuple[list[float], list[mido.Message], float]:
+    '''Flatten a MIDI file to (seconds, messages, end): parallel lists sorted by
+    time, simultaneous events kept in track order (the order fluid_player sends
+    them in). `end` is the file's last event of any kind, including end_of_track,
+    matching when fluid_player reports DONE.
     '''
     mid = mido.MidiFile(file=io.BytesIO(midi_bytes), clip=True)
     timed = []
@@ -75,10 +86,15 @@ def build_events(midi_bytes: bytes, tempo_map: TempoMap,
                 timed.append((tick, msg))
         end_tick = max(end_tick, tick)
     timed.sort(key=lambda e: e[0])   # stable: keeps track order within a tick
+    return ([tempo_map.ticks_to_seconds(t) for t, _ in timed], [m for _, m in timed],
+            tempo_map.ticks_to_seconds(end_tick))
 
-    def to_frame(tick: int) -> int:
-        return round(tempo_map.ticks_to_seconds(tick) * sample_rate)
-    return [to_frame(t) for t, _ in timed], [m for _, m in timed], to_frame(end_tick)
+
+def build_events(midi_bytes: bytes, tempo_map: TempoMap,
+                 sample_rate: int) -> tuple[list[int], list[mido.Message], int]:
+    '''read_events() at normal tempo, in frames.'''
+    seconds, messages, end = read_events(midi_bytes, tempo_map)
+    return ([to_frame(t, sample_rate) for t in seconds], messages, to_frame(end, sample_rate))
 
 
 def chase_events(messages: list[mido.Message]) -> list[mido.Message]:
@@ -114,6 +130,38 @@ def chase_events(messages: list[mido.Message]) -> list[mido.Message]:
     return keep
 
 
+# What FluidSynth starts these controllers at; reset-all-controllers skips them.
+_CC_DEFAULTS = {7: 100, 8: 64, 10: 64}
+
+
+def loop_events(before: list[mido.Message], inside: list[mido.Message]) -> list[mido.Message]:
+    '''What to send on jumping back to a loop's start, after resetting the
+    controllers of the song's channels: the state `before` left them in, plus
+    defaults for whatever only `inside` the loop sets.
+
+    No sysex: a reset would cut the notes the player is holding.
+    '''
+    chased = [m for m in chase_events(before) if m.type != 'sysex']
+    have = {(m.type, m.channel, getattr(m, 'control', None)) for m in chased}
+    defaults = []
+    for m in inside:
+        key = (m.type, getattr(m, 'channel', None), getattr(m, 'control', None))
+        if key in have:
+            continue
+        if m.type == 'program_change':
+            defaults.append(m.copy(program=0))
+        elif m.type == 'control_change' and m.control in _CC_DEFAULTS:
+            defaults.append(m.copy(value=_CC_DEFAULTS[m.control]))
+        else:
+            continue
+        have.add(key)
+    return defaults + chased
+
+
+# Count-in clicks: GM percussion.
+_CLICK_CHANNEL = 9
+_CLICK_ACCENT, _CLICK = (76, 120), (77, 100)   # high/low wood block, velocity
+
 # Clock smoothing (see get_clock_seconds). Blocks arrive in bursts of up to a
 # couple at a time, so each one only nudges the clock's phase by _CLOCK_SLEW of
 # the difference; beyond _CLOCK_SLACK_S it's a real stall, not jitter.
@@ -121,8 +169,53 @@ _CLOCK_SLEW = 0.1
 _CLOCK_SLACK_S = 0.03
 
 
+class _Clock:
+    '''The position since the latest play, seek or tempo change. Replaced whole at
+    each of those, so a MIDI thread that is halfway through reading the old one
+    can't disturb the new one.
+
+    Everything here is in unwrapped frames / sample rate ("time"): it keeps
+    increasing when a loop jumps back. `segments` maps it to positions.
+    '''
+
+    def __init__(self, position: float, scale: float) -> None:
+        self.scale = scale
+        # (time minus perf_counter(), time rendered so far), as of the latest block;
+        # None until the first. Replaced whole, so readers need no lock.
+        self.anchor: tuple[float, float] | None = None
+        self.floor = position   # latest time reported
+        # (time, position) at the start and at each jump. Only the latest few.
+        self.segments: tuple[tuple[float, float], ...] = ((position, position),)
+
+    def rendered(self, start: float, end: float) -> None:
+        offset = start - time.perf_counter()
+        if self.anchor is not None:
+            error = offset - self.anchor[0]
+            if abs(error) < _CLOCK_SLACK_S:
+                offset = self.anchor[0] + error * _CLOCK_SLEW
+        self.anchor = (offset, end)
+
+    def jumped(self, at: float, to: float) -> None:
+        self.segments = (*self.segments[-7:], (at, to))
+
+    def now(self) -> float:
+        if self.anchor is not None:
+            offset, rendered = self.anchor
+            self.floor = max(self.floor, min(
+                time.perf_counter() + offset, rendered + _CLOCK_SLACK_S))
+        return self.floor
+
+    def song_seconds(self, at: float) -> float:
+        '''Times before the first segment give its start.'''
+        for start, position in reversed(self.segments):
+            if at >= start:
+                return (position + at - start) * self.scale
+        return self.segments[0][1] * self.scale
+
+
 class SequencerBackend:
     backend_id = 'sequencer'
+    practice_timing = True
 
     def __init__(self, ffi: ffi_mod.FluidSynthFFI, synth, sample_rate: int) -> None:
         '''Wires up an existing synth without opening an audio device. The app
@@ -140,21 +233,28 @@ class SequencerBackend:
 
         self._lock = threading.Lock()
         self._live_lock = threading.Lock()
+        self._scale = 1.0      # tempo: 0.5 = half speed
+        self._seconds: list[float] = []   # parallel to _messages; _frames is derived
+        self._end_seconds = 0.0
         self._frames: list[int] = []
         self._messages: list[mido.Message] = []
         self._end_frame = 0
         self._loaded = False
         self._channels: set[int] = set()   # channels the loaded file uses
-        self._pos = 0          # next frame to render, in song time
+        self._pos = 0          # next frame to render; before the start in a count-in
+        self._unwrapped = 0    # the same, not counting jumps back by the loop
         self._cursor = 0       # next index into _frames/_messages
         self._running = False
         self._muted = 0        # bit N set = channel N muted
         self._stale = True     # synth state doesn't correspond to _pos
-        # (song seconds minus perf_counter(), song seconds rendered so far), as of
-        # the latest block; None between play and the first block. Replaced whole,
-        # so readers need no lock.
-        self._anchor: tuple[float, float] | None = None
-        self._clock_floor = 0.0   # latest value reported since play/seek
+        self._clock = _Clock(0.0, 1.0)
+        self._loop_seconds: tuple[float, float] | None = None
+        self._loop: tuple[int, int] | None = None   # the same in frames
+        self._loop_cursor = 0
+        self._loop_messages: list[mido.Message] = []   # see loop_events
+        # Count-in: where the song starts, and the (frame, accent) clicks left.
+        self._lead_to: int | None = None
+        self._clicks: list[tuple[int, bool]] = []
         # Programs set through program_change(). On channels the file doesn't use
         # they're re-applied after anything that resets the synth.
         self._live_programs: dict[int, int] = {}
@@ -227,29 +327,46 @@ class SequencerBackend:
             if not self._running:
                 write(self._synth, frames, buf, 0, 2, buf, 1, 2)
                 return
-            start = self._pos
-            self._update_anchor(start, frames)
+            rate, rt = self.sample_rate, self._ffi.rt
+            self._clock.rendered(self._unwrapped / rate, (self._unwrapped + frames) / rate)
             events, n = self._frames, len(self._frames)
             done = 0
             while done < frames:
-                now = start + done
+                if self._loop is not None and self._pos == self._loop[1]:
+                    self._jump_back(rt)
+                now = self._pos
+                while self._clicks and self._clicks[0][0] <= now:
+                    note, velocity = _CLICK_ACCENT if self._clicks.pop(0)[1] else _CLICK
+                    rt['noteon'](self._synth, _CLICK_CHANNEL, note, velocity)
                 while self._cursor < n and events[self._cursor] <= now:
-                    self._send(self._messages[self._cursor], self._ffi.rt, self._muted)
+                    self._send(self._messages[self._cursor], rt, self._muted)
                     self._cursor += 1
                 count = frames - done
                 if self._cursor < n:
                     count = min(count, events[self._cursor] - now)
+                if self._clicks:
+                    count = min(count, self._clicks[0][0] - now)
+                if self._loop is not None and now < self._loop[1]:
+                    count = min(count, self._loop[1] - now)
                 write(self._synth, count, buf, done * 2, 2, buf, done * 2 + 1, 2)
                 done += count
-            self._pos = start + frames
+                self._pos += count
+                self._unwrapped += count
 
-    def _update_anchor(self, start: int, frames: int) -> None:
-        offset = start / self.sample_rate - time.perf_counter()
-        if self._anchor is not None:
-            error = offset - self._anchor[0]
-            if abs(error) < _CLOCK_SLACK_S:
-                offset = self._anchor[0] + error * _CLOCK_SLEW
-        self._anchor = (offset, (start + frames) / self.sample_rate)
+    def _jump_back(self, fn: dict) -> None:
+        '''From the loop's end to its start, on the audio thread. The song's notes are
+        released, not cut, so the repeat is seamless; live notes aren't touched
+        (unless the song uses every channel).
+        '''
+        for ch in self._channels:
+            # Pedals first: resetting them along with the rest wouldn't release notes.
+            for ctrl, value in ((64, 0), (66, 0), (121, 0)):
+                fn['cc'](self._synth, ch, ctrl, value)
+            fn['notes_off'](self._synth, ch)
+        for msg in self._loop_messages:
+            self._send(msg, fn)
+        self._pos, self._cursor = self._loop[0], self._loop_cursor
+        self._clock.jumped(self._unwrapped / self.sample_rate, self._pos / self.sample_rate)
 
     def _send(self, msg: mido.Message, fn: dict, muted: int = 0) -> None:
         kind, s = msg.type, self._synth
@@ -285,16 +402,19 @@ class SequencerBackend:
     # ------------------------------------------------------------------
 
     def load(self, midi_bytes: bytes, tempo_map: TempoMap) -> None:
-        frames, messages, end = build_events(midi_bytes, tempo_map, self.sample_rate)
+        seconds, messages, end = read_events(midi_bytes, tempo_map)
+        frames = [self._to_frame(t) for t in seconds]
         self._halt()
         with self._lock:
-            self._frames, self._messages, self._end_frame = frames, messages, end
+            self._seconds, self._messages, self._end_seconds = seconds, messages, end
+            self._frames, self._end_frame = frames, self._to_frame(end)
+            self._loop_seconds = self._loop = None
             self._channels = {m.channel for m in messages if hasattr(m, 'channel')}
             self._loaded = True
         self._live_programs = {}
         self._move_to(0)
 
-    def play(self) -> None:
+    def play(self, count_in: Sequence[tuple[float, bool]] = ()) -> None:
         if not self._loaded or self._running:
             return
         if not self._ensure_stream():
@@ -308,6 +428,8 @@ class SequencerBackend:
             for (ch, ctrl), value in self._lifted_pedals.items():
                 self._ffi.fn['cc'](self._synth, ch, ctrl, value)
         self._lifted_pedals = {}
+        if count_in:
+            self._start_count_in(count_in)
         self._resume()
 
     def pause(self) -> None:
@@ -316,6 +438,9 @@ class SequencerBackend:
         # Holds at _pos, the end of the last rendered block: everything before it
         # has already been handed to the device.
         self._halt()
+        if self._lead_to is not None and self._pos < self._lead_to:
+            self._pos = self._lead_to   # the cursor is still there
+        self._clear_count_in()
         self._release_notes()
 
     def stop(self) -> None:
@@ -330,7 +455,7 @@ class SequencerBackend:
     def seek(self, seconds: float) -> None:
         was_running = self._running
         self._halt()
-        self._move_to(round(max(0.0, seconds) * self.sample_rate))
+        self._move_to(self._to_frame(max(0.0, seconds)))
         if was_running:
             self._resume()
 
@@ -340,14 +465,72 @@ class SequencerBackend:
 
     def _resume(self) -> None:
         with self._lock:
-            self._anchor = None   # clock holds until the first block
-            self._clock_floor = self._pos / self.sample_rate
+            self._restart_clock()
             self._running = True
+
+    def _restart_clock(self) -> None:
+        self._unwrapped = self._pos
+        self._clock = _Clock(self._pos / self.sample_rate, self._scale)
+
+    def _to_frame(self, seconds: float, scale: float | None = None) -> int:
+        return to_frame(seconds, self.sample_rate, scale or self._scale)
+
+    def _start_count_in(self, count_in: Sequence[tuple[float, bool]]) -> None:
+        '''Only valid while halted.'''
+        start = self._pos
+        self._clicks = sorted((start - self._to_frame(s), accent) for s, accent in count_in)
+        self._lead_to = start
+        self._pos = self._clicks[0][0]
+
+    def _clear_count_in(self) -> None:
+        self._lead_to, self._clicks = None, []
+
+    # Practice timing. Both take effect mid-playback without a gap.
+
+    # Whatever takes time is computed before taking the lock, which the audio
+    # callback would otherwise wait for.
+
+    def set_tempo_scale(self, scale: float) -> None:
+        if scale == self._scale:
+            return
+        frames = [self._to_frame(t, scale) for t in self._seconds]
+        loop, loop_cursor = self._loop_frames(self._loop_seconds, frames, scale)
+        with self._lock:
+            ratio, self._scale = self._scale / scale, scale
+            self._frames, self._end_frame = frames, self._to_frame(self._end_seconds)
+            self._loop, self._loop_cursor = loop, loop_cursor
+            # _cursor stays: it's an index, so no event is repeated or skipped.
+            self._pos = round(self._pos * ratio)
+            if self._lead_to is not None:
+                self._lead_to = round(self._lead_to * ratio)
+                self._clicks = [(round(f * ratio), accent) for f, accent in self._clicks]
+            if self._running:
+                self._restart_clock()
+
+    def set_loop(self, loop: tuple[float, float] | None) -> None:
+        messages = []
+        if loop is not None:
+            first, last = (bisect.bisect_left(self._seconds, t) for t in loop)
+            messages = loop_events(self._messages[:first], self._messages[first:last])
+        frames, cursor = self._loop_frames(loop, self._frames, self._scale)
+        with self._lock:
+            self._loop_seconds, self._loop_messages = loop, messages
+            self._loop, self._loop_cursor = frames, cursor
+
+    def _loop_frames(self, loop: tuple[float, float] | None, event_frames: list[int],
+                     scale: float) -> tuple[tuple[int, int] | None, int]:
+        if loop is None:
+            return None, 0
+        start, end = (self._to_frame(t, scale) for t in loop)
+        if end <= start:
+            return None, 0
+        return (start, end), bisect.bisect_left(event_frames, start)
 
     def _set_position(self, frame: int) -> None:
         with self._lock:
             self._pos = frame
             self._cursor = bisect.bisect_left(self._frames, frame)
+            self._clear_count_in()
 
     def _move_to(self, frame: int) -> None:
         '''Jump to `frame` with the synth in the state it would have there.'''
@@ -416,16 +599,18 @@ class SequencerBackend:
         stalls the clock, and it never runs backwards during playback.
 
         Like FluidPlayerBackend's clock, this leads what's heard by the output
-        latency.
+        latency; get_heard_seconds() doesn't.
         '''
+        clock = self._clock
         if not self._running:
-            return self._pos / self.sample_rate
-        anchor = self._anchor
-        if anchor is not None:
-            offset, rendered = anchor
-            self._clock_floor = max(self._clock_floor, min(
-                time.perf_counter() + offset, rendered + _CLOCK_SLACK_S))
-        return self._clock_floor
+            return self._pos / self.sample_rate * self._scale
+        return clock.song_seconds(clock.now())
+
+    def get_heard_seconds(self) -> float:
+        clock, stream = self._clock, self._stream
+        if not self._running:
+            return self._pos / self.sample_rate * self._scale
+        return clock.song_seconds(clock.now() - (stream.latency if stream else 0.0))
 
     def get_status(self) -> PlayerStatus:
         '''DONE once past the file's last event. The position keeps advancing
@@ -433,7 +618,10 @@ class SequencerBackend:
         '''
         if not self._running:
             return PlayerStatus.READY
-        return PlayerStatus.DONE if self._pos >= self._end_frame else PlayerStatus.PLAYING
+        loop = self._loop
+        if self._pos < self._end_frame or (loop is not None and self._pos < loop[1]):
+            return PlayerStatus.PLAYING
+        return PlayerStatus.DONE
 
     # ------------------------------------------------------------------
     # Muting + live passthrough
