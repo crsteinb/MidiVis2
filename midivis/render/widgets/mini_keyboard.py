@@ -33,3 +33,13 @@ def white_index(note: int) -> int:
     position both white and black keys along the keyboard's white-key grid.
     '''
     return (note // 12) * 7 + _WHITE_KEY_OFFSETS[note % 12]
+
+
+def key_span(note: int, x: float, width: float) -> tuple[float, float]:
+    '''(left, width) of a key on an 88-key keyboard drawn from `x`, `width` wide.'''
+    white_w = width / NUM_WHITE_KEYS
+    left = x + (white_index(note) - white_index(FIRST_NOTE)) * white_w
+    if is_black(note):
+        black_w = white_w * 0.6
+        return left + white_w - black_w / 2, black_w
+    return left, white_w - 1

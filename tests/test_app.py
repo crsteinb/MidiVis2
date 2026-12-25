@@ -19,12 +19,18 @@ class _StubEngine:
     '''
 
     backend_id = 'stub'
+    practice_timing = True
 
     def __init__(self):
         self.loaded_bytes = None
         self.tempo_map = None
         self.status = PlayerStatus.READY
         self.clock = 0.0
+        self.latency = 0.0
+        self.scale = 1.0
+        self.loop = None
+        self.count_in = ()
+        self.loads = 0
         self.seeks = []
         self.programs: dict[int, int] = {}
         self.ccs: list[tuple[int, int, int]] = []
@@ -33,13 +39,16 @@ class _StubEngine:
         self.notes_off: list[tuple[int, int]] = []
 
     def load(self, midi_bytes, tempo_map):
+        self.loads += 1
+        self.loop = None
         self.loaded_bytes = midi_bytes
         self.tempo_map = tempo_map
         self.status = PlayerStatus.READY
         self.clock = 0.0
 
-    def play(self):
+    def play(self, count_in=()):
         self.status = PlayerStatus.PLAYING
+        self.count_in = count_in
 
     def pause(self):
         self.status = PlayerStatus.READY
@@ -54,6 +63,15 @@ class _StubEngine:
 
     def get_clock_seconds(self):
         return self.clock
+
+    def get_heard_seconds(self):
+        return self.clock - self.latency * self.scale
+
+    def set_tempo_scale(self, scale):
+        self.scale = scale
+
+    def set_loop(self, loop):
+        self.loop = loop
 
     def get_status(self):
         return self.status
@@ -387,7 +405,7 @@ class AppRecordingTest(unittest.TestCase):
         self.assertAlmostEqual(saved[0][1], shown[1], places=2)
 
     def test_recording_is_refused_if_playback_does_not_start(self):
-        self.engine.play = lambda: None
+        self.engine.play = lambda *_: None
         self.app.arm_recording('Take', channel=1, program=0)
         self.assertFalse(self.app.start_recording())
         self.assertEqual(self.app.recorder.state, RecordState.IDLE)

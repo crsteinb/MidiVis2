@@ -102,6 +102,9 @@ class BarsSlot(SlotBase):
                 pygame.draw.line(screen, pal['measure'], (x, ry), (x, ry + roll_h))
                 screen.blit(measure_font.render(str(n + 1), True, pal['text_dim']), (x + 2, ry + 2))
 
+        practice = getattr(app, 'practice', None)
+        state_colors = {'hit': pal['practice_hit'], 'missed': pal['practice_miss']}
+
         for (s, e, note, _, _) in app.note_events:
             if note not in note_top:
                 continue
@@ -112,6 +115,8 @@ class BarsSlot(SlotBase):
             color = (pal['note_active']
                      if (note in active_notes and s <= app.elapsed < e)
                      else pal['note'])
+            if practice is not None and practice.enabled:
+                color = state_colors.get(practice.note_state(s, note), color)
             nt, nh = note_top[note], note_h[note]
             nr = (max(roll_x, x1), int(nt),
                   max(1, min(roll_x + roll_w, x2) - max(roll_x, x1)),

@@ -62,13 +62,21 @@ class TimelineSlot(SlotBase):
         draw_handle(screen, rect.x, rect.y, rect.height, pal)
         scrub_x, scrub_w = self._scrub_dim(rect)
         total = app.total_dur
-        progress = min(1.0, app.elapsed / total) if total > 0 else 0.0
+        elapsed = max(0.0, app.elapsed)   # negative during a count-in from the start
+        progress = min(1.0, elapsed / total) if total > 0 else 0.0
 
         pygame.draw.rect(screen, pal['tl_bg'], (scrub_x, rect.y, scrub_w, rect.height))
 
         fill_w = int(scrub_w * progress)
         if fill_w > 0:
             pygame.draw.rect(screen, pal['tl_fill'], (scrub_x, rect.y, fill_w, rect.height))
+
+        practice = getattr(app, 'practice', None)
+        loop = practice.loop_seconds if practice else None
+        if loop and total > 0:
+            x1, x2 = (scrub_x + int(scrub_w * min(1.0, t / total)) for t in loop)
+            pygame.draw.rect(screen, pal['practice_loop'],
+                             (x1, rect.bottom - 7, max(2, x2 - x1), 5), border_radius=2)
 
         if total > 0:
             for i in range(1, 11):
@@ -90,7 +98,7 @@ class TimelineSlot(SlotBase):
         pygame.draw.rect(screen, pal['tl_label_bg'], (label_x, rect.y, LABEL_W, rect.height))
         pygame.draw.line(screen, pal['tl_border'], (label_x, rect.y), (label_x, rect.y + rect.height - 1))
 
-        el_surf = small.render(_fmt_time(app.elapsed), True, pal['tl_head'])
+        el_surf = small.render(_fmt_time(elapsed), True, pal['tl_head'])
         to_surf = small.render(f'/ {_fmt_time(total)}', True, pal['tl_text'])
         total_w = el_surf.get_width() + 3 + to_surf.get_width()
         tx = label_x + (LABEL_W - total_w) // 2

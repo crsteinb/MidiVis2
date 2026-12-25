@@ -4,8 +4,11 @@ Repo: C:\Users\crste\git\MidiVis2
 Plan: documentation/architecture/FullRewritePlan.md
 
 ## Current milestone
-7 — Practice mode: **not started.** See "Notes for the next session (Milestone 7)"
-under "Milestone 6 progress" below.
+8 — Polish & docs: **not started.** Read "Start here for Milestone 8" directly below.
+
+Milestone 7 (Practice mode) is implemented and merged to `main`. No manual test results
+had been recorded when it was merged: the steps under "Milestone 7 progress" are still
+worth running.
 
 Milestone 6 (Sequencer backend) and a separate bug-fix pass over older code
 ("Pre-Milestone-7 bug-fix pass" below) are implemented and merged to `main`. When
@@ -26,7 +29,133 @@ blocking close-out — the underlying model/API for both is fully done and
 tested, just not editable from the UI yet; pick either up opportunistically
 whenever convenient, they don't block Milestone 6.
 
-## Milestone 6 progress (this session)
+## Start here for Milestone 8
+
+The scope is in FullRewritePlan.md: rewrite `CLAUDE.md` for the new layout, and a
+packaging pass.
+
+### Before starting
+Ask the user for the results of the manual tests, and fix any bugs they report first.
+As of the end of Milestone 7 **none had been run**, for Milestone 6, the bug-fix pass or
+Milestone 7 (the user said so when Milestone 7 started). Nobody has listened to the
+sequencer backend or used a real MIDI keyboard with it.
+- (no findings recorded yet)
+
+### Worth deciding
+- Whether `sequencer` should become the default backend. Practice tempo and count-in
+  only work there. Wait for the listening tests.
+
+### Optional, not blocking
+- UI left over from Milestone 5: per-channel role picker, drum pad remapping, and live
+  notes in the traditional view while recording.
+- No way in the app to discard a bad take or delete a track.
+- No UI for `practice.timing_offset_ms`, or for saying which hand a track is.
+- A lost audio device is only reopened by `play()`.
+- A song that uses channel 9 overrides the previewed drum kit; a song that uses every
+  channel shares one with live playing.
+- Audio pauses while the window is dragged or resized, on both backends. The cause is
+  in pygame (see Milestone 6's deviations), so there is no easy fix.
+
+## Milestone 7 progress
+
+Scope per Plan Part 4/3.5: hand isolation, practice tempo, looping, count-in, scoring,
+and a practice slot. All done.
+
+### What it does
+The **Practice** button (or View > Slots > Practice) opens a panel above the keyboard:
+notes fall towards the keys, with these controls on top.
+- **Hand** and **track**: what you're practising. Drums are never included.
+- **Hear**: everything, only the other parts, or only yours.
+- **Tempo**: 25-150% in steps of 5; click the value to go back to 100%.
+- **Count-in**: one measure of clicks before playback. Not repeated on each loop.
+- **Loop**: repeats a range of measures, shown on the timeline. Turning it on the first
+  time picks four measures from the playhead; clicking "from" or "to" moves that end to
+  the playhead.
+
+Keys and notes turn green when right and orange when wrong or missed, in all views. The
+panel shows the score, how early or late you are on average, and the last loop pass.
+
+### New files
+- `midivis/practice/scoring.py`: one pass over the expected notes. Pure.
+- `midivis/practice/session.py`: settings, what's expected, and scoring across loop
+  passes. Pure; its docstring explains the timing.
+- `midivis/practice/hands.py`: hand assignment, and removing notes from the audio.
+- `midivis/render/slots/practice.py`: the panel.
+- `tests/test_practice.py`.
+
+### Changed files
+- `midivis/audio/sequencer.py`: tempo scale, loop, count-in, and a new `_Clock`. Read
+  the "Time" and "Threading" parts of its docstring before editing.
+- `midivis/audio/engine.py`, `fluid_player.py`: new interface members
+  `practice_timing`, `get_heard_seconds()`, `set_tempo_scale()`, `set_loop()`, and
+  `play(count_in)`.
+- `midivis/app.py`: a "Practice mode" section. All changes go through
+  `change_practice()`; `_load_into()` is the one place that sets up an engine.
+- `midivis/notation/engraver.py`: `EngravedNote.onsets_s`, to match notes to scores.
+- `midivis/midi/model.py` (`signature_at`), `midivis/settings.py` (`practice`), `main.py`,
+  `render/theme.py`, `render/dashboard.py`, `render/widgets/mini_keyboard.py`
+  (`key_span`), the timeline, bars, traditional and keyboard slots, and tests.
+
+### How the points left by Milestone 6 were handled
+- **Output latency:** key presses are judged against `get_heard_seconds()`, the clock
+  minus the output latency. The sequencer uses the latency PortAudio reports. For the
+  player it's **an estimate** (93ms, its full buffer). `practice.timing_offset_ms` in
+  `settings.json` corrects what neither knows about, e.g. Bluetooth headphones.
+- **The player backend:** tempo and count-in are greyed out, and clicking them says to
+  use the sequencer. Looping works by seeking, so it isn't seamless. The rest works.
+
+### Deviations from the plan
+- **Muting a hand removes its notes from the MIDI data and reloads it**, instead of
+  muting channels: both hands are often on one channel, or in one track. Changing
+  "Hear", or the hand or track while it isn't "all", restarts sounding notes.
+- **Hands come from track names** ("RightHand", "LH"...), otherwise from the middle C
+  split the notation uses. The per-track staff setting the plan counts on was never
+  built (see Milestone 4's deviations).
+- **Timing feedback is an average**, not per note. A key counts as right within 150ms.
+- **Practice mode and the panel are one switch**; there's no scoring without the panel.
+- While recording, looping and scoring are off and practice settings are locked. The
+  tempo still applies, so a take can be recorded slowly.
+- The sheet views and timeline still follow the engine's clock, as before, so they run
+  ahead of the falling notes by the output latency.
+
+### Test results
+- `python -m unittest discover -s tests`: 368 passing (58 new).
+- `tools/compare_backends.py`: all 13 files still within limits at normal tempo.
+- **Real FluidSynth, rendered offline**, two-measure loops in five files: each repeat as
+  loud as the last (within 0.1dB) and closely matching in shape. Pitch is unchanged at 50%
+  tempo. A tempo change takes about 1ms, reloading for "Hear" up to about 30ms.
+- **`main.run()` on the real audio device, muted, with simulated key presses**, on both
+  backends: a 75% loop with count-in, scoring across the jump, both sheet views, and
+  settings saved on exit. The clock never ran backwards within a pass, and the sequencer
+  had no dropouts. Simulated presses timed by the app's own clock scored 5-8ms late,
+  which is the frame rate; this does **not** check the latency figures.
+- The practice panel draws in about 0.5ms on the densest files.
+- **Not verified:** nobody has listened to it or played along. So the latency correction,
+  how the loop jump sounds and the click volume are unconfirmed, and no real MIDI
+  keyboard was used.
+
+### Manual test steps for you to run
+1. `python main.py`, open the Beethoven file (its tracks are named by hand), choose
+   **Audio > Sequencer**, and click **Practice**.
+2. Press Space: four clicks, then the song. The clicks should be in tempo, and notes
+   should reach the line as you hear them.
+3. Play along with a MIDI keyboard or the computer keyboard. Playing with the sound
+   should average near 0 ms. If it's off by a steady amount, tell me, or put it in
+   `practice.timing_offset_ms` (positive if it says late).
+4. Set the tempo to 50% while playing: slower, same pitch, no gap.
+5. Click **Loop** and listen to several repeats: no gap, click or stuck note at the jump.
+   Hold a key across a jump; it should keep sounding.
+6. Choose **Right hand** and **Hear: other parts**: only the left hand plays.
+7. Pause during a count-in: the playhead should return to where you pressed Space.
+8. Record a take with a loop on: it should run straight through, and the loop should
+   come back afterwards.
+9. Switch to **Audio > FluidSynth Player** with practice open: tempo greys out, and
+   looping still works, less smoothly.
+10. Try the light theme and a small window. Restart: hand, tempo, "Hear" and count-in
+    should be remembered.
+11. Turn Practice off: everything plays at normal speed again.
+
+## Milestone 6 progress
 
 Scope per Plan Part 4/3.1: build `SequencerBackend`, wire the `audio.backend`
 switch, validate side by side against the player backend. All three are done.
@@ -135,15 +264,6 @@ during a swap; a failed swap lost the old engine; sostenuto stayed down on pause
 Play at the very end sometimes only rewound; WASAPI dropouts went undetected; menu
 checkmarks drew as an empty box.
 
-### Notes for the next session (Milestone 7)
-- Tempo scaling: `build_events()` turns ticks into frames, so scaling belongs there,
-  along with `get_clock_seconds()`/`seek()`, which are in unscaled song seconds.
-  Looping: `render()` is where the position advances. Neither exists for the player.
-- `Recorder` is now timed by the engine clock (see the bug-fix pass below), so it
-  follows whatever `get_clock_seconds()` returns, including under scaled tempo.
-- Still open from Milestone 5: the per-channel role picker, drum pad remap UI, and
-  the traditional view's live-recording overlay. They don't block anything.
-
 ## Pre-Milestone-7 bug-fix pass
 
 A review of the whole application found bugs from earlier milestones. They were
@@ -219,8 +339,8 @@ tests for app, channel remap, input manager, load and recorder. `load.py`'s
 - No way in the app to discard a bad take or delete a track.
 - If a song uses channel 9, its drum kit wins over the one previewed.
 - If a song uses every channel, live playing still shares one with it.
-- See also Milestone 6's deviations (window dragging, lost output device) and its notes
-  for the next session (UI still open from Milestone 5).
+- See also Milestone 6's deviations (window dragging, lost output device) and
+  "Start here for Milestone 8" (UI still open from Milestone 5).
 
 ## Post-Milestone-5 bugfixes (reported by user, fixed same session as reported)
 

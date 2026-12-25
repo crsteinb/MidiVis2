@@ -169,6 +169,8 @@ class TraditionalSlot(SlotBase):
             active = getattr(app, 'active_notes', set())
 
             visible_notes = [n for n in engraving.notes if n.track_id in enabled]
+            practice = getattr(app, 'practice', None)
+            scoring = practice is not None and practice.enabled
             geoms = {}   # id(note) -> (note_x, [(step, y, midi_note, accidental)], color)
             for n in visible_notes:
                 # note_x is the notehead's time-based *left* edge (matching
@@ -196,6 +198,13 @@ class TraditionalSlot(SlotBase):
                 color = (pal['trad_note_act'] if any_active
                           else pal['trad_note_past'] if left_x < playhead_x
                           else pal['trad_note'])
+                if scoring:
+                    states = [practice.note_state(t, m)
+                              for t, (m, _step, _acc) in zip(n.onsets_s, n.pitches)]
+                    if 'missed' in states:
+                        color = pal['practice_miss']
+                    elif 'hit' in states:
+                        color = pal['practice_hit']
                 positions = [(step, _step_y(step, ref_step, rb), midi_note, acc)
                              for midi_note, step, acc in n.pitches]
                 geoms[id(n)] = (note_x, positions, color)

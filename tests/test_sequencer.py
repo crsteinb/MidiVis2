@@ -267,6 +267,171 @@ class PlaybackTest(SequencerTestCase):
         self.assertEqual(self.engine.get_status(), PlayerStatus.READY)
 
 
+class PracticeTimingTest(SequencerTestCase):
+    '''Tempo scaling, looping and count-in.'''
+
+    def onsets(self):
+        return [(c[2], c[4]) for c in self.ffi.named('noteon')]
+
+    def test_half_tempo_doubles_every_distance(self):
+        self.engine.set_tempo_scale(0.5)
+        self.engine.play()
+        self.render(2999)
+        self.assertEqual(self.onsets(), [(60, 0), (62, 1000), (64, 2000)])
+        self.assertEqual(self.engine.get_status(), PlayerStatus.PLAYING)
+        self.render(1)
+        self.assertEqual(self.engine.get_status(), PlayerStatus.DONE)
+        self.engine.pause()
+        self.assertAlmostEqual(self.engine.get_clock_seconds(), 1.5)
+
+    def test_tempo_change_mid_song_keeps_the_place(self):
+        self.engine.play()
+        self.render(500)   # the note at 500 hasn't been sent yet
+        self.engine.set_tempo_scale(0.5)
+        self.assertAlmostEqual(self.engine.get_clock_seconds(), 0.5)
+        self.render(300)
+        self.engine.set_tempo_scale(1.25)
+        self.assertAlmostEqual(self.engine._pos / RATE * 1.25, 0.65)
+        self.render(281)
+        self.assertEqual(self.onsets(), [(60, 0), (62, 500), (64, 1080)])
+
+    def test_seek_lands_on_the_note_at_any_tempo(self):
+        for percent in range(25, 155, 5):
+            with self.subTest(percent=percent):
+                self.engine.set_tempo_scale(percent / 100)
+                self.engine.seek(0.5)
+                self.engine.play()
+                self.ffi.clear()
+                self.render(1)
+                self.assertEqual(self.onsets(), [(62, 0)])
+                self.engine.stop()
+
+    def test_loop_repeats_exactly(self):
+        for block in (7, 64, 700, 3000):   # up to several repeats in one block
+            with self.subTest(block=block):
+                self.engine.stop()
+                self.engine.set_loop((0.5, 1.0))
+                self.engine.play()
+                self.ffi.clear()
+                self.render(2400, block)
+                self.assertEqual(self.onsets(),
+                                 [(60, 0), (62, 500), (62, 1000), (62, 1500), (62, 2000)])
+
+    def test_loop_up_to_the_end_never_finishes(self):
+        self.engine.set_loop((1.0, 1.5))
+        self.engine.play()
+        self.render(1500)
+        self.assertEqual(self.engine.get_status(), PlayerStatus.DONE)   # for no time at all
+        self.render(1)
+        self.assertEqual(self.engine.get_status(), PlayerStatus.PLAYING)
+        self.engine.set_loop(None)
+        self.render(1000)
+        self.assertEqual(self.engine.get_status(), PlayerStatus.DONE)
+
+    def test_a_loop_already_passed_is_ignored(self):
+        self.engine.seek(1.0)
+        self.engine.set_loop((0.0, 0.5))
+        self.engine.play()
+        self.render(600)
+        self.assertEqual(self.engine.get_status(), PlayerStatus.DONE)
+
+    def test_jump_back_releases_notes_and_uses_the_audio_thread_table(self):
+        self.engine.set_loop((0.5, 1.0))
+        self.engine.play()
+        self.render(1000)
+        self.ffi.clear()
+        self.render(1)
+        self.assertEqual({table for table, _, _ in self.ffi.calls}, {'rt'})
+        names = [c[0] for c in self.ffi.named('cc', 'notes_off', 'noteon')]
+        self.assertLess(names.index('notes_off'), names.index('noteon'))
+        self.assertIn(('cc', 0, 64, 0), self.ffi.named('cc'))
+        self.assertIn(('cc', 0, 7, 90), self.ffi.named('cc'))
+
+    def test_clock_is_continuous_apart_from_the_jump(self):
+        with unittest.mock.patch.object(seq_mod.time, 'perf_counter') as now:
+            now.return_value = 0.0
+            self.engine._stream = unittest.mock.Mock(latency=0.05)
+            self.engine.set_loop((0.5, 1.0))
+            self.engine.seek(0.9)
+            self.engine.play()
+            clock, heard = [], []
+            for i in range(12):
+                now.return_value = i * 0.02
+                self.render(20, block=20)
+                clock.append(round(self.engine.get_clock_seconds(), 3))
+                heard.append(round(self.engine.get_heard_seconds(), 3))
+        self.assertEqual(clock, [0.9, 0.92, 0.94, 0.96, 0.98] + [
+            round(0.5 + 0.02 * i, 3) for i in range(7)])
+        # Still in the previous pass while the new one isn't audible yet.
+        self.assertEqual(heard, [0.9, 0.9, 0.9, 0.91, 0.93, 0.95, 0.97, 0.99,
+                                 0.51, 0.53, 0.55, 0.57])
+
+    def test_heard_position_scales_the_latency(self):
+        with unittest.mock.patch.object(seq_mod.time, 'perf_counter') as now:
+            now.return_value = 0.0
+            self.engine._stream = unittest.mock.Mock(latency=0.1)
+            self.engine.set_tempo_scale(0.5)
+            self.engine.play()
+            for i in range(41):
+                now.return_value = i * 0.01
+                self.render(10, block=10)
+            self.assertAlmostEqual(self.engine.get_clock_seconds(), 0.2)
+            self.assertAlmostEqual(self.engine.get_heard_seconds(), 0.15)
+
+    def test_a_reader_holding_the_old_clock_cannot_disturb_a_seek(self):
+        self.engine.play()
+        self.render(1000)
+        old = self.engine._clock
+        self.engine.seek(0.0)
+        old.now()
+        self.assertEqual(self.engine.get_clock_seconds(), 0.0)
+
+    def test_count_in_clicks_then_starts_on_time(self):
+        self.engine.seek(0.5)
+        self.engine.play([(0.4, True), (0.2, False)])
+        self.assertAlmostEqual(self.engine.get_clock_seconds(), 0.1)
+        self.ffi.clear()
+        self.render(500, block=64)
+        notes = [(c[1], c[2], c[4]) for c in self.ffi.named('noteon')]
+        self.assertEqual(notes, [(9, 76, 0), (9, 77, 200), (0, 62, 400)])
+
+    def test_count_in_from_the_start_runs_below_zero(self):
+        self.engine.play([(0.4, True)])
+        self.render(100)
+        self.assertLess(self.engine.get_clock_seconds(), 0)
+
+    def test_pause_or_seek_cancels_a_count_in(self):
+        self.engine.seek(0.5)
+        self.engine.play([(0.4, True), (0.2, False)])
+        self.render(100)
+        self.engine.pause()
+        self.assertEqual(self.engine.get_clock_seconds(), 0.5)
+        self.engine.play()
+        self.ffi.clear()
+        self.render(300)
+        self.assertEqual(self.onsets(), [(62, 0)])
+
+    def test_tempo_change_during_count_in(self):
+        self.engine.seek(0.5)
+        self.engine.play([(0.4, True), (0.2, False)])
+        self.render(100)
+        self.engine.set_tempo_scale(0.5)
+        self.ffi.clear()
+        self.render(700)
+        self.assertEqual(self.onsets(), [(77, 200), (62, 600)])
+
+
+class LoopEventsTest(unittest.TestCase):
+    def test_restores_what_the_loop_changes(self):
+        cc = lambda c, v: M('control_change', control=c, value=v)
+        before = [M('sysex', data=(0x7E, 0x7F, 9, 1)), M('program_change', program=5), cc(11, 80)]
+        inside = [M('program_change', program=9), cc(7, 20), cc(7, 10), cc(11, 1), cc(1, 50),
+                  M('note_on', note=60), M('sysex', data=(1,))]
+        # Volume goes back to its default; modulation is covered by the reset.
+        self.assertEqual(seq_mod.loop_events(before, inside),
+                         [cc(7, 100), M('program_change', program=5), cc(11, 80)])
+
+
 class DeviceRecoveryTest(SequencerTestCase):
     '''play() after the stream died: reopen, or fail softly and recover later.'''
 

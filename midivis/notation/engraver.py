@@ -66,6 +66,8 @@ class EngravedNote:
     tuplet: tuple[int, int] | None
     tie_prev: bool
     tie_next: bool
+    # When each of `pitches` really starts, before snapping and chord grouping.
+    onsets_s: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -224,6 +226,7 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
     # overlap or a tiny phantom rest once engraved literally. This builds a
     # fresh list of NoteEvents; Timeline.note_events itself (and therefore
     # playback/the bars view's active-note highlighting) is never touched.
+    originals = note_events
     if grid_denominator:
         note_events = [
             NoteEvent(*quantize.snap_note_span(ne.start_tick, ne.end_tick,
@@ -233,6 +236,9 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
             for ne in note_events
         ]
 
+    onset_s = {id(ne): tempo_map.ticks_to_seconds(orig.start_tick)
+               for ne, orig in zip(note_events, originals)}
+
     total_ticks = max((ne.end_tick for ne in note_events), default=0)
     chords = _group_chords(note_events, staff_of, ticks_per_beat)
     rests = _find_rests(chords, ticks_per_beat, time_sig, tempo_map, total_ticks)
@@ -241,6 +247,7 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
     for (start_tick, staff, track_id), members in sorted(chords.items()):
         end_tick = start_tick + min(m.end_tick - m.start_tick for m in members)
         segments = quantize.split_across_barlines(start_tick, end_tick, ticks_per_beat, time_sig)
+        onsets_s = tuple(onset_s[id(m)] for m in members)
         for i, (seg_start, seg_end) in enumerate(segments):
             q_ticks = quantize.quantize_duration_ticks(seg_end - seg_start, ticks_per_beat)
             dc = quantize.classify_duration(q_ticks / ticks_per_beat)
@@ -252,7 +259,8 @@ def engrave(note_events: list[NoteEvent], tempo_map: TempoMap,
                 end_s=tempo_map.ticks_to_seconds(seg_end),
                 track_id=track_id, staff=staff, pitches=pitches,
                 note_type=dc.note_type, dots=dc.dots, tuplet=dc.tuplet,
-                tie_prev=(i > 0), tie_next=(i < len(segments) - 1)))
+                tie_prev=(i > 0), tie_next=(i < len(segments) - 1),
+                onsets_s=onsets_s))
 
     beam_groups = _beam_groups(notes, rests, ticks_per_beat, time_sig)
     return Engraving(notes=notes, rests=rests, beam_groups=beam_groups)

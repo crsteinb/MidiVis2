@@ -14,6 +14,7 @@ samples-rendered/sample-rate, a true audio-derived clock.
 '''
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
@@ -30,13 +31,19 @@ class PlayerStatus(Enum):
 @runtime_checkable
 class AudioEngine(Protocol):
     backend_id: str   # the "audio.backend" setting value that selects this engine
+    # Whether set_tempo_scale(), set_loop() and play()'s count_in do anything. If
+    # not, the app loops by seeking and does without the other two.
+    practice_timing: bool
 
     def load(self, midi_bytes: bytes, tempo_map: TempoMap) -> None:
         '''Load a MIDI file (already-serialized bytes) for playback.'''
         ...
 
-    def play(self) -> None:
-        '''Resume/start playback from the current position.'''
+    def play(self, count_in: Sequence[tuple[float, bool]] = ()) -> None:
+        '''Resume/start playback from the current position. `count_in` is clicks to
+        play first, as (song seconds before that position, accented); meanwhile the
+        clock runs up to the position from before it, possibly from below 0.
+        '''
         ...
 
     def pause(self) -> None:
@@ -52,7 +59,23 @@ class AudioEngine(Protocol):
         ...
 
     def get_clock_seconds(self) -> float:
-        '''Authoritative elapsed time, in seconds.'''
+        '''Authoritative elapsed time, in seconds. Song time: at half tempo it
+        advances half a second per second, and it jumps back when a loop repeats.
+        '''
+        ...
+
+    def get_heard_seconds(self) -> float:
+        '''The position coming out of the speakers right now, which trails
+        get_clock_seconds() by the output latency.
+        '''
+        ...
+
+    def set_tempo_scale(self, scale: float) -> None:
+        '''0.5 = half speed. Kept across load().'''
+        ...
+
+    def set_loop(self, loop: tuple[float, float] | None) -> None:
+        '''On reaching the second position, jump to the first. Cleared by load().'''
         ...
 
     def get_status(self) -> PlayerStatus:

@@ -39,6 +39,15 @@ _DEFAULTS = {
         # driver name to try first, e.g. 'wasapi' | 'dsound' | 'waveout'
         'driver': 'auto',
     },
+    'practice': {   # see practice/session.py
+        'tempo_percent': 100,
+        'hand': 'both',      # 'both' | 'right' | 'left'
+        'playback': 'all',   # 'all' | 'others' | 'mine'
+        'count_in': True,
+        # Subtracted from every key press when scoring. For equipment with a delay
+        # the system doesn't report, such as Bluetooth headphones.
+        'timing_offset_ms': 0,
+    },
     'notation': {
         # "Note accuracy threshold" for the traditional view: snap each
         # note's onset/release to the nearest 1/N note before engraving, so
