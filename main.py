@@ -18,7 +18,8 @@ import pygame
 from midivis import settings as cfg
 from midivis.app import App
 from midivis.audio import setup as audio_setup
-from midivis.audio.fluid_player import FluidPlayerBackend
+from midivis.audio import factory
+from midivis.audio.fluidsynth_ffi import DRIVERS
 from midivis.input.manager import InputManager
 from midivis.midi import quantize
 from midivis.midi.recorder import RecordState
@@ -72,13 +73,7 @@ def run() -> None:
     clock = pygame.time.Clock()
     fonts = fonts_mod.get_fonts()
 
-    engine = None
-    try:
-        engine = FluidPlayerBackend(audio_cfg['fluidsynth_bin'], audio_cfg['soundfont'])
-    except Exception as e:
-        print(f'FluidSynth init failed: {e}')
-
-    app = App(engine)
+    app = App(factory.create_engine_or_fallback(audio_cfg))
     app.notation_snap_grid = user_settings.get('notation', {}).get(
         'snap_grid', quantize.DEFAULT_SNAP_GRID)
 
@@ -128,6 +123,38 @@ def run() -> None:
         muted = app.input_manager.computer_keyboard.muted if app.input_manager else False
         return [MenuItem('kb_toggle', 'Computer Keyboard Input', checked=not muted)]
 
+    # Checkmarks show the engine actually running, which differs from the setting
+    # if startup had to fall back. Disabled mid-recording: the swap reloads the
+    # file into a new engine, which would put a gap in the take.
+    def _audio_items() -> list[MenuItem]:
+        current = app.engine.backend_id if app.engine else None
+        idle = app.recorder.state == RecordState.IDLE
+        items = [MenuItem(f'audio_backend:{bid}', label, checked=(bid == current), enabled=idle)
+                 for bid, label in factory.BACKENDS.items()]
+        if current == 'fluid_player':
+            items += [MenuItem('sep', separator=True),
+                      MenuItem('audio_driver', 'Player Driver', submenu_fn=_audio_driver_items)]
+        return items
+
+    def _audio_driver_items() -> list[MenuItem]:
+        current = audio_cfg.get('driver', 'auto')
+        idle = app.recorder.state == RecordState.IDLE
+        return [MenuItem(f'audio_driver:{d}', 'Auto' if d == 'auto' else d,
+                         checked=(d == current), enabled=idle)
+                for d in ('auto', *DRIVERS)]
+
+    def _change_audio(**changes) -> None:
+        '''Apply + save new audio settings, or leave everything as it was if the
+        new engine can't start.
+        '''
+        try:
+            app.set_engine(factory.create_engine({**audio_cfg, **changes}))
+        except Exception as e:
+            print(f'Audio switch failed, keeping the current engine: {e}')
+            return
+        audio_cfg.update(changes)
+        cfg.save(user_settings)
+
     def _theme_items() -> list[MenuItem]:
         current = user_settings.get('theme', 'dark')
         return [
@@ -164,6 +191,7 @@ def run() -> None:
         # to the right of their short labels.
         TopMenu('view', 'View', _view_items, width=200, submenu_width=210),
         TopMenu('keyboard', 'Keyboard', _keyboard_items, width=220),
+        TopMenu('audio', 'Audio', _audio_items, width=230, submenu_width=140),
     ], height=MENU_H)
 
     def _cleanup() -> None:
@@ -215,6 +243,16 @@ def run() -> None:
                 user_settings.setdefault('notation', {})['snap_grid'] = value
                 cfg.save(user_settings)
                 app.set_notation_snap_grid(value)
+                continue
+            if action and action.startswith('audio_backend:'):
+                backend = action[len('audio_backend:'):]
+                if app.engine is None or backend != app.engine.backend_id:
+                    _change_audio(backend=backend)
+                continue
+            if action and action.startswith('audio_driver:'):
+                # Only offered while the player is running -- possibly as a startup
+                # fallback, so the saved backend may still be the sequencer.
+                _change_audio(backend='fluid_player', driver=action[len('audio_driver:'):])
                 continue
             if action and action.startswith('slot_toggle:'):
                 slot_manager.toggle_visible(action[len('slot_toggle:'):])

@@ -13,7 +13,7 @@ from __future__ import annotations
 import glob
 import os
 
-_DLL_NAME = 'libfluidsynth-3.dll'
+from midivis.audio.fluidsynth_ffi import LIB_NAME
 
 _FLUIDSYNTH_BIN_GLOBS = [
     r'C:\Program Files\FluidSynth\bin',
@@ -36,7 +36,7 @@ def find_fluidsynth_bin() -> str | None:
     '''Best-effort search of common install locations for libfluidsynth-3.dll.'''
     for pattern in _FLUIDSYNTH_BIN_GLOBS:
         for path in glob.glob(pattern):
-            if os.path.isfile(os.path.join(path, _DLL_NAME)):
+            if os.path.isfile(os.path.join(path, LIB_NAME)):
                 return path
     return None
 
@@ -62,10 +62,10 @@ def prompt_for_fluidsynth_bin() -> str | None:
     messagebox.showinfo(
         'MidiVis setup',
         'MidiVis needs FluidSynth to play audio.\n\n'
-        f'Select the "bin" folder of a FluidSynth install (the one containing {_DLL_NAME}).')
+        f'Select the "bin" folder of a FluidSynth install (the one containing {LIB_NAME}).')
     path = filedialog.askdirectory(title='Select FluidSynth bin folder')
     root.destroy()
-    if path and os.path.isfile(os.path.join(path, _DLL_NAME)):
+    if path and os.path.isfile(os.path.join(path, LIB_NAME)):
         return path
     return None
 
@@ -93,7 +93,7 @@ def ensure_audio_paths(settings: dict) -> bool:
     audio = settings.setdefault('audio', {})
 
     bin_dir = audio.get('fluidsynth_bin', '')
-    if not (bin_dir and os.path.isfile(os.path.join(bin_dir, _DLL_NAME))):
+    if not (bin_dir and os.path.isfile(os.path.join(bin_dir, LIB_NAME))):
         bin_dir = find_fluidsynth_bin() or prompt_for_fluidsynth_bin()
         if not bin_dir:
             return False

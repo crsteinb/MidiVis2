@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from midivis.app import App
 from midivis.audio.engine import PlayerStatus
@@ -14,6 +15,8 @@ class _StubEngine:
     '''Minimal AudioEngine stand-in — exercises App's delegation without touching
     real FluidSynth/hardware, which unit tests shouldn't depend on.
     '''
+
+    backend_id = 'stub'
 
     def __init__(self):
         self.loaded_bytes = None
@@ -119,6 +122,42 @@ class AppWithStubEngineTest(unittest.TestCase):
     def test_seek_clamps_negative_to_zero(self):
         self.app.seek(-5.0)
         self.assertEqual(self.engine.seeks[-1], 0.0)
+
+    def test_set_engine_carries_over_playback_state(self):
+        muted_track = next(iter(self.app.tracks))
+        self.app.toggle_track(muted_track)
+        self.app.seek(3.0)
+        self.app.play()
+        new = _StubEngine()
+        self.app.set_engine(new)
+        self.assertEqual(self.engine.status, PlayerStatus.READY)   # old one shut down
+        self.assertIs(self.app.engine, new)
+        self.assertEqual(new.loaded_bytes, self.engine.loaded_bytes)
+        self.assertEqual(new.muted, self.engine.muted)
+        self.assertEqual(self.app.elapsed, 3.0)
+        self.assertTrue(self.app.playing)
+
+    def test_set_engine_failure_keeps_the_old_engine_playing(self):
+        self.app.play()
+        new = _StubEngine()
+        new.shutdown = mock.Mock()
+        new.load = mock.Mock(side_effect=RuntimeError('broken'))
+        with self.assertRaises(RuntimeError):
+            self.app.set_engine(new)
+        new.shutdown.assert_called_once()
+        self.assertIs(self.app.engine, self.engine)
+        self.assertTrue(self.app.playing)
+
+    def test_play_from_just_short_of_the_end_restarts(self):
+        self.engine.clock = self.app.total_dur - 1e-5   # rounded to a sample
+        self.app.play()
+        self.assertEqual(self.app.elapsed, 0.0)
+
+    def test_set_engine_with_no_file_loaded(self):
+        app = App(engine=None)
+        new = _StubEngine()
+        app.set_engine(new)
+        self.assertIsNone(new.loaded_bytes)
 
     def test_update_resets_on_done(self):
         self.app.play()

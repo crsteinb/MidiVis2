@@ -32,6 +32,10 @@ _DEFAULTS = {
     'audio': {
         'fluidsynth_bin': '',  # folder containing libfluidsynth-3.dll
         'soundfont': '',       # path to a .sf2 file
+        'backend': 'fluid_player',  # 'fluid_player' | 'sequencer'
+        # fluid_player backend only: 'auto' (first that works) or a FluidSynth
+        # driver name to try first, e.g. 'wasapi' | 'dsound' | 'waveout'
+        'driver': 'auto',
     },
     'notation': {
         # "Note accuracy threshold" for the traditional view: snap each

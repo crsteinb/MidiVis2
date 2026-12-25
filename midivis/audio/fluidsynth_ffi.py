@@ -1,15 +1,18 @@
 '''Shared ctypes bindings to libfluidsynth.
 
 Extracted from the old MidiVis's fluid_engine.py (the FluidEngine class hand-rolled
-its own bindings inline) so both FluidPlayerBackend (this milestone) and the future
-SequencerBackend (Milestone 6, Plan Part 3.1 — renders via fluid_synth_write_s16
-directly instead of fluid_player) sit on one binding layer rather than each
-duplicating ctypes signatures independently.
+its own bindings inline) so both FluidPlayerBackend and SequencerBackend (which
+renders via fluid_synth_write_float directly instead of using fluid_player) sit on
+one binding layer rather than each duplicating ctypes signatures independently.
+
+Platform differences (library name, DLL search path, driver names) are confined to
+this file (Plan Part 3.8). Only Windows has actually been run.
 '''
 from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from ctypes import c_char_p, c_double, c_int, c_size_t, c_void_p
 from dataclasses import dataclass
 
@@ -23,7 +26,15 @@ MIDI_NOTE_ON = 0x90
 # fluid_player playback callback signature: int (*)(void *data, fluid_midi_event_t *event)
 MIDI_CALLBACK_TYPE = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
 
-_DLL_NAME = 'libfluidsynth-3.dll'
+if sys.platform == 'win32':
+    LIB_NAME = 'libfluidsynth-3.dll'
+    DRIVERS = ('wasapi', 'dsound', 'waveout')
+elif sys.platform == 'darwin':
+    LIB_NAME = 'libfluidsynth.3.dylib'
+    DRIVERS = ('coreaudio',)
+else:
+    LIB_NAME = 'libfluidsynth.so.3'
+    DRIVERS = ('pipewire', 'pulseaudio', 'alsa')
 
 # fluid_log level FLUID_WARN — driver-probe diagnostics like "SDL3 not initialized".
 # FLUID_ERR/FLUID_PANIC are unaffected by suppressing this level.
@@ -51,9 +62,20 @@ def _bind(lib) -> dict:
         'noteon':                fn('fluid_synth_noteon',     [c_void_p, c_int, c_int, c_int], c_int),
         'noteoff':               fn('fluid_synth_noteoff',    [c_void_p, c_int, c_int],        c_int),
         'cc':                    fn('fluid_synth_cc',         [c_void_p, c_int, c_int, c_int], c_int),
+        'get_cc':                fn('fluid_synth_get_cc',     [c_void_p, c_int, c_int, c_void_p], c_int),
         'prog':                  fn('fluid_synth_program_change', [c_void_p, c_int, c_int],    c_int),
         'notes_off':             fn('fluid_synth_all_notes_off',  [c_void_p, c_int],           c_int),
         'sounds_off':            fn('fluid_synth_all_sounds_off', [c_void_p, c_int],           c_int),
+        'system_reset':          fn('fluid_synth_system_reset',   [c_void_p],                  c_int),
+        'pitch_bend':            fn('fluid_synth_pitch_bend',     [c_void_p, c_int, c_int],    c_int),
+        'channel_pressure':      fn('fluid_synth_channel_pressure', [c_void_p, c_int, c_int],  c_int),
+        'key_pressure':          fn('fluid_synth_key_pressure', [c_void_p, c_int, c_int, c_int], c_int),
+        'sysex':                 fn('fluid_synth_sysex',
+                                    [c_void_p, c_char_p, c_int, c_void_p, c_void_p, c_void_p, c_int], c_int),
+        # (synth, frames, left buf, left offset, left stride, right buf, offset, stride)
+        'write_float':           fn('fluid_synth_write_float',
+                                    [c_void_p, c_int, c_void_p, c_int, c_int,
+                                     c_void_p, c_int, c_int], c_int),
         # playback callback helpers
         'event_get_type':    fn('fluid_midi_event_get_type',    [c_void_p],            c_int),
         'event_get_channel': fn('fluid_midi_event_get_channel', [c_void_p],            c_int),
@@ -81,31 +103,55 @@ def _bind(lib) -> dict:
 
 @dataclass
 class FluidSynthFFI:
-    '''Bound libfluidsynth function table plus the loaded CDLL and log-callback
-    reference, both of which must stay alive for as long as the bindings are used.
+    '''Bound libfluidsynth function tables. `fn` releases the GIL around each
+    call; `rt` holds it, and is only for SequencerBackend's audio callback (see
+    the threading notes in sequencer.py for why, and why nothing else may).
     '''
-    lib: ctypes.CDLL
     fn: dict
-    _warn_cb: object
+    rt: dict
 
 
 def load(bin_dir: str) -> FluidSynthFFI:
-    '''Load libfluidsynth-3.dll from bin_dir and bind the function table.'''
-    os.add_dll_directory(bin_dir)  # Python 3.8+ DLL dependency resolution on Windows
-    lib = ctypes.CDLL(os.path.join(bin_dir, _DLL_NAME))
-    fn = _bind(lib)
+    '''Load the FluidSynth library from bin_dir and bind the function table.'''
+    if hasattr(os, 'add_dll_directory'):  # Windows-only: DLL dependency resolution
+        os.add_dll_directory(bin_dir)
+    path = os.path.join(bin_dir, LIB_NAME)
+    lib = ctypes.CDLL(path)
 
-    log_cb_type = ctypes.CFUNCTYPE(None, c_int, c_char_p, c_void_p)
-    warn_cb = log_cb_type(lambda lvl, msg, data: None)
-    lib.fluid_set_log_function.argtypes = [c_int, log_cb_type, c_void_p]
+    # NULL disables the level. Must not be a Python no-op function: FluidSynth can
+    # log while holding its synth mutex, and a Python callback would then wait for
+    # the GIL -- which SequencerBackend's audio callback holds while waiting for
+    # that same mutex.
+    lib.fluid_set_log_function.argtypes = [c_int, c_void_p, c_void_p]
     lib.fluid_set_log_function.restype = c_void_p
-    lib.fluid_set_log_function(_FLUID_WARN, warn_cb, None)
+    lib.fluid_set_log_function(_FLUID_WARN, None, None)
 
-    return FluidSynthFFI(lib=lib, fn=fn, _warn_cb=warn_cb)
+    return FluidSynthFFI(fn=_bind(lib), rt=_bind(ctypes.PyDLL(path)))
+
+
+def create_synth(ffi: FluidSynthFFI, soundfont: str, sample_rate: float,
+                 settings_int: dict[bytes, int] | None = None):
+    '''Create (settings, synth) with `soundfont` loaded, cleaning up on failure.'''
+    f = ffi.fn
+    settings = f['new_fluid_settings']()
+    if not settings:
+        raise RuntimeError('fluid_settings creation failed')
+    f['setnum'](settings, b'synth.sample-rate', float(sample_rate))
+    for key, value in (settings_int or {}).items():
+        f['setint'](settings, key, value)
+    synth = f['new_fluid_synth'](settings)
+    if not synth:
+        f['delete_fluid_settings'](settings)
+        raise RuntimeError('fluid_synth creation failed')
+    if f['sfload'](synth, soundfont.encode(), 1) == -1:
+        f['delete_fluid_synth'](synth)
+        f['delete_fluid_settings'](settings)
+        raise RuntimeError(f'sfload failed: {soundfont}')
+    return settings, synth
 
 
 def create_audio_driver(ffi: FluidSynthFFI, settings, synth,
-                         drivers: tuple[str, ...] = ('wasapi', 'dsound', 'waveout')):
+                         drivers: tuple[str, ...] = DRIVERS):
     '''Try each driver name in order, returning (driver_handle, driver_name) for the
     first one that initializes.
 

@@ -40,6 +40,8 @@ from midivis.notation.engraver import Engraving
 class App:
     def __init__(self, engine: AudioEngine | None) -> None:
         self.engine = engine
+        # What the engine was last given to play, so set_engine() can hand it over.
+        self._midi_bytes: bytes | None = None
         self.midi_path: str | None = None
         self.title: str = ''
         self.tempo_map: TempoMap | None = None
@@ -178,10 +180,32 @@ class App:
         for tid, new_ch in ch_remap.items():
             self.track_channels[tid] = {new_ch}
 
+        self._midi_bytes = mid_bytes
         if self.engine:
             self.engine.load(mid_bytes, self.tempo_map)
             self._update_track_muting()
         return True
+
+    def set_engine(self, engine: AudioEngine) -> None:
+        '''Swap audio engines mid-session, carrying over the loaded file,
+        position, mutes and play/pause state. Takes ownership of `engine` and
+        shuts the old one down. If the new one can't take over, shuts *it* down
+        and raises, leaving the old one in place.
+        '''
+        old, was_playing = self.engine, self.playing
+        try:
+            if self._midi_bytes is not None:
+                engine.load(self._midi_bytes, self.tempo_map)
+                self._update_track_muting(engine)
+                engine.seek(self.elapsed)
+        except Exception:
+            engine.shutdown()
+            raise
+        self.engine = engine
+        if old:
+            old.shutdown()
+        if was_playing:
+            self.play()
 
     def set_notation_snap_grid(self, grid_denominator: int) -> None:
         '''Change the traditional view's "note accuracy threshold" and
@@ -216,7 +240,8 @@ class App:
         if not self.loaded or not self.engine:
             return
         self._preview_elapsed = None
-        if self.elapsed >= self.total_dur:
+        # The tolerance covers engines that round positions to whole samples.
+        if self.elapsed >= self.total_dur - 0.001:
             self.engine.stop()
             self._reset_playback()
         self._sync_event_index()
@@ -421,23 +446,27 @@ class App:
     # ------------------------------------------------------------------
 
     def input_note_on(self, note: int, velocity: int = 100) -> None:
-        if self.engine:
-            self.engine.note_on(self._kb_channel, note, velocity)
+        engine = self.engine
+        if engine:
+            engine.note_on(self._kb_channel, note, velocity)
         self.input_notes.add(note)
 
     def input_note_off(self, note: int) -> None:
-        if self.engine:
-            self.engine.note_off(self._kb_channel, note)
+        engine = self.engine
+        if engine:
+            engine.note_off(self._kb_channel, note)
         self.input_notes.discard(note)
 
     def drum_note_on(self, note: int, velocity: int = 100) -> None:
-        if self.engine:
-            self.engine.note_on(channel_remap.DRUM_CHANNEL, note, velocity)
+        engine = self.engine
+        if engine:
+            engine.note_on(channel_remap.DRUM_CHANNEL, note, velocity)
         self.drum_notes.add(note)
 
     def drum_note_off(self, note: int) -> None:
-        if self.engine:
-            self.engine.note_off(channel_remap.DRUM_CHANNEL, note)
+        engine = self.engine
+        if engine:
+            engine.note_off(channel_remap.DRUM_CHANNEL, note)
         self.drum_notes.discard(note)
 
     def live_cc(self, channel: int, ctrl: int, value: int) -> None:
@@ -445,8 +474,9 @@ class App:
         3.7) -- forwarded straight to the audio engine so FluidSynth's own
         handling engages for live/preview notes, not just recorded ones.
         '''
-        if self.engine:
-            self.engine.cc(channel, ctrl, value)
+        engine = self.engine
+        if engine:
+            engine.cc(channel, ctrl, value)
 
     # ------------------------------------------------------------------
     # Track list / mute
@@ -468,13 +498,14 @@ class App:
         self._rebuild_active_notes()
         self._update_track_muting()
 
-    def _update_track_muting(self) -> None:
-        if not self.engine:
+    def _update_track_muting(self, engine: AudioEngine | None = None) -> None:
+        engine = engine or self.engine
+        if not engine:
             return
         for channels in self.track_channels.values():
             for ch in channels:
                 ch_on = any(ch in self.track_channels.get(t, set()) for t in self.enabled_tracks)
-                self.engine.set_channel_muted(ch, not ch_on)
+                engine.set_channel_muted(ch, not ch_on)
 
     # ------------------------------------------------------------------
     # On-screen keyboard passthrough
@@ -499,6 +530,6 @@ class App:
             self.recorder.discard()
         if self.input_manager:
             self.input_manager.stop()
-        if self.engine:
-            self.engine.shutdown()
-            self.engine = None
+        engine, self.engine = self.engine, None
+        if engine:
+            engine.shutdown()
